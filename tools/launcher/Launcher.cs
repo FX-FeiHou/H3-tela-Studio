@@ -190,16 +190,87 @@ sealed class Service : IDisposable {
     }
 }
 
+// ---------------------------------------------------------------- 启动画面
+// 深色底 + 中间一团紫色光晕，头像图形（不带图标的方块底），渐变字标 H3-tela Studio。全部自己画，窗口多大都居中。
+sealed class Splash : Control {
+    readonly Image mascot;
+    readonly string version;
+    string note = "正在启动工作台…"; bool long_, error;
+    const float MascotBody = 360f, MascotPad = 144f;          // splash-mascot.png：头像本体高 360，四周留 144 的柔光边
+
+    public Splash() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        try { using (var st = typeof(Splash).Assembly.GetManifestResourceStream("splash-mascot.png")) if (st != null) mascot = Image.FromStream(st); } catch { }
+        try { version = "v" + System.Text.RegularExpressions.Regex.Replace(UpdateCore.Installed(Entry.Root), @"^(\d+\.\d+)\.0$", "$1"); } catch { version = ""; }
+    }
+    // 换底下那行字。多行的说明（报错、没有 WebView2）改放到字标下面，能折行
+    public void Say(string text, bool isError) { note = text ?? ""; error = isError; long_ = true; Invalidate(); }
+
+    static Font F(string family, float px, FontStyle st) { return new Font(family, Math.Max(1f, px), st, GraphicsUnit.Pixel); }
+    static void Glow(Graphics g, float cx, float cy, float r, Color c) {
+        using (var path = new System.Drawing.Drawing2D.GraphicsPath()) {
+            path.AddEllipse(cx - r, cy - r, r * 2, r * 2);
+            using (var b = new System.Drawing.Drawing2D.PathGradientBrush(path)) {
+                b.CenterPoint = new PointF(cx, cy); b.CenterColor = c; b.SurroundColors = new[] { Color.FromArgb(0, c) };
+                b.Blend = new System.Drawing.Drawing2D.Blend { Positions = new[] { 0f, .25f, .5f, .75f, 1f }, Factors = new[] { 0f, .08f, .35f, .75f, 1f } };
+                g.FillEllipse(b, cx - r, cy - r, r * 2, r * 2);
+            }
+        }
+    }
+    protected override void OnPaintBackground(PaintEventArgs e) { }
+    protected override void OnPaint(PaintEventArgs e) {
+        var g = e.Graphics; int W = ClientSize.Width, H = ClientSize.Height;
+        g.Clear(Color.FromArgb(9, 7, 15));
+        if (W < 10 || H < 10) return;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
+        float k = Math.Max(.8f, Math.Min(1.6f, Math.Min(W / 1440f, H / 860f) * 1.05f)) * Math.Max(1f, g.DpiX / 96f) / (g.DpiX > 96 ? 1.1f : 1f);
+        float cx = W / 2f, cy = H / 2f;
+        Glow(g, cx, cy - 40 * k, 560 * k, Color.FromArgb(235, 58, 30, 112));
+        Glow(g, cx, cy - 60 * k, 260 * k, Color.FromArgb(130, 118, 62, 190));
+        if (mascot != null) {
+            float body = 150 * k, s = body / MascotBody, iw = mascot.Width * s, ih = mascot.Height * s;
+            g.DrawImage(mascot, cx - iw / 2, cy - 92 * k - ih / 2, iw, ih);
+        }
+        var fmt = System.Drawing.StringFormat.GenericTypographic;
+        using (var f1 = F("Segoe UI Semibold", 38 * k, FontStyle.Regular)) using (var f2 = F("Segoe UI Light", 22 * k, FontStyle.Regular)) {
+            SizeF a = g.MeasureString("H3-tela", f1, 4000, fmt), b = g.MeasureString("Studio", f2, 4000, fmt);
+            float gap = 10 * k, x = cx - (a.Width + gap + b.Width) / 2, baseY = cy + 50 * k;
+            float asc1 = f1.Size * f1.FontFamily.GetCellAscent(f1.Style) / f1.FontFamily.GetEmHeight(f1.Style);
+            float asc2 = f2.Size * f2.FontFamily.GetCellAscent(f2.Style) / f2.FontFamily.GetEmHeight(f2.Style);
+            using (var gb = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(x - 1, baseY - asc1, a.Width + 2, a.Height), Color.White, Color.FromArgb(196, 160, 255), 0f))
+                g.DrawString("H3-tela", f1, gb, x, baseY - asc1, fmt);
+            using (var sb = new SolidBrush(Color.FromArgb(150, 132, 190))) g.DrawString("Studio", f2, sb, x + a.Width + gap, baseY - asc2, fmt);
+        }
+        var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(190, 170, 228)))
+            g.DrawString("小  肥  猴", f, b, cx, cy + 82 * k, mid);
+        if (long_) {
+            var top = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near };
+            float w = Math.Min(W - 80, 980 * k);
+            using (var f = F("Microsoft YaHei UI", 13 * k, FontStyle.Regular)) using (var b = new SolidBrush(error ? Color.FromArgb(255, 190, 170) : Color.FromArgb(200, 188, 228)))
+                g.DrawString(note, f, b, new RectangleF(cx - w / 2, cy + 118 * k, w, Math.Max(20, H - (cy + 118 * k) - 24)), top);
+        } else {
+            using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(150, 135, 185)))
+                g.DrawString(note, f, b, cx, H - 58 * k, mid);
+        }
+        var right = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
+        using (var f = F("Segoe UI", 11 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(95, 84, 125)))
+            g.DrawString(version, f, b, W - 36 * k, H - 34 * k, right);
+    }
+}
+
 // ---------------------------------------------------------------- 主窗口
 sealed class Shell : Form {
     readonly Service service;
-    readonly Label status;
-    readonly PictureBox logo;
+    readonly Splash splash;
     WebView2 view;
     bool full; FormBorderStyle oldBorder; FormWindowState oldState; Rectangle oldBounds;
     bool quitting;
     readonly string boundsFile;
-    static readonly Color Dark = Color.FromArgb(13, 22, 24);
+    static readonly Color Dark = Color.FromArgb(9, 7, 15);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
     public Shell() {
@@ -207,11 +278,8 @@ sealed class Shell : Form {
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         boundsFile = Path.Combine(Entry.Root, "webui", "data", "window.json");
         LoadBounds();
-        logo = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Width = 132, Height = 132, BackColor = Dark };
-        try { using (var ico = new Icon(Icon, 256, 256)) logo.Image = ico.ToBitmap(); } catch { }
-        status = new Label { Text = "正在启动工作台…", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Height = 80, Font = new Font("Microsoft YaHei UI", 11f), ForeColor = Color.FromArgb(190, 225, 225), BackColor = Dark };
-        Controls.Add(logo); Controls.Add(status);
-        Layout += delegate { Place(); };
+        splash = new Splash { Dock = DockStyle.Fill };
+        Controls.Add(splash);
         service = new Service(Entry.Root);
         Shown += async delegate { await Boot(); };
         FormClosing += OnClosing;
@@ -222,10 +290,6 @@ sealed class Shell : Form {
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
         try { int on = 1; if (DwmSetWindowAttribute(Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref on, 4); } catch { }   // 深色标题栏
-    }
-    void Place() {
-        logo.Left = (ClientSize.Width - logo.Width) / 2; logo.Top = ClientSize.Height / 2 - logo.Height - 6;
-        status.Left = 40; status.Width = Math.Max(100, ClientSize.Width - 80); status.Top = ClientSize.Height / 2 + 10;
     }
     void LoadBounds() {
         var area = Screen.PrimaryScreen.WorkingArea;
@@ -261,8 +325,7 @@ sealed class Shell : Form {
             }
             await OpenView();
         } catch (Exception ex) {
-            status.ForeColor = Color.FromArgb(255, 190, 170); status.Height = 300; status.TextAlign = ContentAlignment.TopCenter;
-            status.Text = "没能启动：\n" + ex.Message; Place();
+            splash.Say("没能启动：\n" + ex.Message, true);
         }
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -276,8 +339,8 @@ sealed class Shell : Form {
         } catch (Exception ex) {
             // 没装 WebView2 运行库（Win10 老系统可能没有）：退回用默认浏览器打开
             Process.Start(new ProcessStartInfo(service.Url) { UseShellExecute = true });
-            status.Text = "这台电脑没有 WebView2 运行库，已改用浏览器打开工作台。\n关闭这个窗口会同时停止后台。\n\n（装上 Microsoft Edge WebView2 Runtime 后，工作台会直接显示在这个窗口里）\n" + ex.Message;
-            status.Height = 200; Place(); return;
+            splash.Say("这台电脑没有 WebView2 运行库，已改用浏览器打开工作台。\n关闭这个窗口会同时停止后台。\n\n（装上 Microsoft Edge WebView2 Runtime 后，工作台会直接显示在这个窗口里）\n" + ex.Message, false);
+            return;
         }
         view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Dark, Visible = false };
         Controls.Add(view);
@@ -298,7 +361,7 @@ sealed class Shell : Form {
         core.ContainsFullScreenElementChanged += delegate { SetFull(core.ContainsFullScreenElement); };
         core.ProcessFailed += delegate { try { BeginInvoke((Action)delegate { try { core.Reload(); } catch { } }); } catch { } };
         bool shown = false;
-        core.NavigationCompleted += delegate { if (shown) return; shown = true; view.Visible = true; view.BringToFront(); logo.Visible = false; status.Visible = false; view.Focus(); };
+        core.NavigationCompleted += delegate { if (shown) return; shown = true; view.Visible = true; view.BringToFront(); splash.Visible = false; view.Focus(); };
         core.Navigate(service.Url);
         // 后台自己没了（崩了、被结束）：说清楚，别留一个白窗口
         if (!service.Attached) {

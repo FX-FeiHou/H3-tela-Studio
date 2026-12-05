@@ -63,6 +63,7 @@ def build(dest: Path):
     cmd += [f"/reference:{n}" for n in ("System.dll", "System.Core.dll", "System.Drawing.dll", "System.Windows.Forms.dll",
                                          "System.Web.Extensions.dll", "System.IO.Compression.dll", "System.IO.Compression.FileSystem.dll")]
     cmd += [f"/reference:{WV2 / WV2_FILES[0]}", f"/reference:{WV2 / WV2_FILES[1]}"]
+    cmd += [f"/resource:{HERE / 'splash-mascot.png'},splash-mascot.png"]              # 启动画面的头像，编进 exe
     cmd += [str(HERE / n) for n in ("UpdateCore.cs", "UpdateTrust.cs", "Launcher.cs")]
     r = subprocess.run(cmd, capture_output=True)
     msg = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
