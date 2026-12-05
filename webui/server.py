@@ -1,0 +1,1606 @@
+# -*- coding: utf-8 -*-
+"""小肥猴 H3-tela Studio - 本地后端（只用 Python 标准库）。
+
+启停 tela serve、素材上传与素材库、视频截取与截帧、任务队列、进度、历史、设置、GPU 状态。
+"""
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # 自带的精简版 Python 不会自动把脚本目录加进来
+import updater
+
+ROOT = Path(__file__).resolve().parent            # .../H3-tela/webui
+TELA_HOME = ROOT.parent                           # .../H3-tela
+DATA = ROOT / "data"
+INPUTS = ROOT / "inputs"
+OUTPUTS = ROOT / "outputs"
+CACHE = ROOT / "cache"
+STATIC = ROOT / "static"
+for d in (DATA, INPUTS, OUTPUTS, CACHE):
+    d.mkdir(parents=True, exist_ok=True)
+
+SETTINGS_FILE = DATA / "settings.json"
+HISTORY_FILE = DATA / "history.json"
+INDEX_FILE = DATA / "inputs.json"
+NOFLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+# 完整包自带 ffmpeg 时放在 ffmpeg 文件夹里；没有就用系统里装的
+os.environ["PATH"] = os.pathsep.join([str(TELA_HOME / "ffmpeg"), str(TELA_HOME / "bin"), os.environ.get("PATH", "")])
+
+OWN_MODELS = TELA_HOME / "models"                 # 项目自带的模型目录：H3-tela/models（结构同 ComfyUI 的 models）
+OWN_TELA = TELA_HOME / "bin" / "tela.exe"
+
+DEFAULT_SETTINGS = {
+    "tela_exe": "",       # 留空 = 项目自带的 bin/tela.exe
+    "models_dir": "",     # 留空 = 项目自带的 models 文件夹
+    "tela_port": 8765,
+    "webui_port": 8770,
+    "vram_budget": "auto",
+    "preload_codecs": "auto",
+    "extra_args": "",
+    "notify": True,
+    "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
+    "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
+}
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+SETTINGS = {**DEFAULT_SETTINGS, **load_json(SETTINGS_FILE, {})}
+# 以前会把自带 tela 的完整路径存进设置，文件夹一挪就失效。存的就是自带那份的，改回留空
+if SETTINGS.get("tela_exe") and Path(SETTINGS["tela_exe"]).name.lower() == "tela.exe" and not Path(SETTINGS["tela_exe"]).exists() and OWN_TELA.exists():
+    SETTINGS["tela_exe"] = ""
+try:
+    if SETTINGS.get("tela_exe") and Path(SETTINGS["tela_exe"]).resolve() == OWN_TELA.resolve():
+        SETTINGS["tela_exe"] = ""
+except Exception:
+    pass
+save_json(SETTINGS_FILE, SETTINGS)
+TELA_URL = f"http://127.0.0.1:{SETTINGS['tela_port']}"
+
+
+def models_dir():
+    """设置里填了别的目录就用那个，留空用项目自带的 models 文件夹。"""
+    d = (SETTINGS.get("models_dir") or "").strip().strip('"')
+    return Path(d) if d else OWN_MODELS
+
+
+# ---- tela 只认固定文件名的几个配套模型。用户的 ComfyUI 里常常是别的名字（比如 _uncensored 版、放在子文件夹里），
+#      这里放宽：找到同一种模型的其他名字，就在原地建一个标准名字的硬链接（不占空间，原文件不动）。
+#      (说明, 子目录, tela 要的文件名, 还去哪些目录找, 认作同一种模型的名字, 优先带这个词的, 是否必需)
+SUPPORT_MODELS = [
+    ("文本编码器", "text_encoders", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", ("text_encoders", "clip"),
+     r"qwen3vl[_-]?32b.*minimax[_-]?h3.*int8", "", True),
+    ("视频 VAE", "vae", "minimax_h3_video_vae_int8_convrot.safetensors", ("vae",),
+     r"minimax[_-]?h3[_-]?video[_-]?vae.*int8", "", True),
+    ("音频 VAE", "vae", "minimax_h3_audio_vae_fp32.safetensors", ("vae",),
+     r"minimax[_-]?h3[_-]?audio[_-]?vae", "fp32", True),
+    ("生图 VAE", "vae", "minimax_h3_image_vae_fp16.safetensors", ("vae",),
+     r"minimax[_-]?h3[_-]?image[_-]?vae", "fp16", False),
+]
+
+
+def support_models(fix=False):
+    """查配套模型齐不齐。fix=True 时给名字不标准的建硬链接。
+    返回 (linked, missing)：linked = [(说明, 原文件名, 标准名)]；missing = [给用户看的一句话]（只含必需的）。"""
+    m = models_dir()
+    linked, missing = [], []
+    for label, sub, name, dirs, pat, prefer, required in SUPPORT_MODELS:
+        dst = m / sub / name
+        if dst.exists():
+            continue
+        cands = []
+        for d in dirs:
+            if (m / d).is_dir():
+                for f in (m / d).rglob("*.safetensors"):
+                    try:
+                        if re.search(pat, f.name, re.I) and f.stat().st_size > 2**20:
+                            cands.append(f)
+                    except OSError:
+                        pass
+        # 名字最接近标准名的优先：先看有没有指定的精度，再挑名字最短的
+        cands.sort(key=lambda f: (0 if (prefer and prefer in f.name.lower()) else 1, len(f.name), f.name.lower()))
+        if not cands:
+            if required:
+                missing.append(f"缺少{label}：把 {name} 放到 {m / sub}")
+            continue
+        src = cands[0]
+        if not fix:
+            continue                                  # 有可以代用的，启动时会自动处理，不算缺
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(src, dst)
+            linked.append((label, src.name, name))
+            log(f"{label}：{src.name} 不是 tela 认的名字，已建立同名链接 {name}（不占空间，原文件没动）")
+        except OSError as e:
+            if required:
+                missing.append(f"{label}找到了 {src.name}，但 tela 只认 {name}，自动建链接又失败了（{e.strerror or e}）。"
+                               f"请把它复制一份，改名为 {name}，放到 {m / sub}")
+    return linked, missing
+
+
+def models_note():
+    """设置里模型目录下面的提示。没问题返回空串。"""
+    if not (models_dir() / "diffusion_models").is_dir():
+        return "这个目录里还没有 diffusion_models 文件夹，模型列表会是空的"
+    try:
+        return "；".join(support_models(False)[1])
+    except Exception:
+        return ""
+
+
+def tela_fail_hint(tail):
+    """把 tela 启动失败时的英文报错翻成能照着做的话。"""
+    text = " | ".join(tail)
+    m = re.search(r"(text encoder|video vae|audio vae|image vae|vae)[^|]*not found:?\s*([^|]+)", text, re.I)
+    if m:
+        what = {"text encoder": "文本编码器", "video vae": "视频 VAE", "audio vae": "音频 VAE", "image vae": "生图 VAE"}.get(m.group(1).lower(), "VAE")
+        f = Path(m.group(2).strip())
+        return f"模型目录里缺少{what}：把 {f.name} 放到 {f.parent}。这个文件在模型包里；自己下载的话，文件名必须完全一样。"
+    return ""
+
+
+def tela_exe():
+    d = (SETTINGS.get("tela_exe") or "").strip().strip('"')
+    return str(Path(d)) if d else str(OWN_TELA)
+
+
+def app_version():
+    try:
+        return str(json.loads((ROOT / "version.json").read_text(encoding="utf-8-sig"))["version"])
+    except Exception:
+        return "1.0.0"
+
+
+def log(msg, tag="工作台"):
+    """打到启动窗口里。窗口编码不认的字符换成 ?，不让打印把任务弄挂。"""
+    line = f"[{time.strftime('%H:%M:%S')}] [{tag}] {msg}"
+    try:
+        print(line, flush=True)
+    except Exception:
+        try:
+            enc = sys.stdout.encoding or "utf-8"
+            print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
+        except Exception:
+            pass
+
+
+# ---- 不留孤儿进程：工作台被关掉（包括直接关窗口）时 tela 跟着退出；启动 tela 前先清掉占着同一端口的旧 tela
+_JOB = None
+
+
+def _job_handle():
+    """Windows 作业对象：本进程一结束，放进去的子进程由系统一起结束。"""
+    global _JOB
+    if _JOB is not None or os.name != "nt":
+        return _JOB
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = wintypes.HANDLE
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        class BASIC(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD)]
+
+        class IOC(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in ("a", "b", "c", "d", "e", "f")]
+
+        class EXT(ctypes.Structure):
+            _fields_ = [("Basic", BASIC), ("Io", IOC), ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        h = k.CreateJobObjectW(None, None)
+        info = EXT()
+        info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if h and k.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            _JOB = (k, h)
+        else:
+            _JOB = False
+    except Exception:
+        _JOB = False
+    return _JOB
+
+
+def bind_child(proc):
+    j = _job_handle()
+    if j:
+        try:
+            j[0].AssignProcessToJobObject(j[1], int(proc._handle))
+        except Exception:
+            pass
+
+
+def stale_tela(port, keep=None):
+    """找出旧后台残留的 tela.exe：返回 [(pid, 原因)]。
+    算残留的两种情况：还占着 tela 端口的；用我们这份 tela.exe 跑 serve、但启动它的工作台已经不在了的（孤儿进程）。
+    别的工作台正开着时它的 tela 不算，正在用命令行单独跑的 tela render 也不算。"""
+    if os.name != "nt":
+        return []
+    ps = ("$l=@(Get-NetTCPConnection -State Listen -LocalPort %d -ErrorAction SilentlyContinue|ForEach-Object{$_.OwningProcess});"
+          "Get-CimInstance Win32_Process -Filter \"Name='tela.exe'\"|ForEach-Object{"
+          "$alive=[bool](Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue);"
+          "'{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId,[int]$alive,[int]($l -contains $_.ProcessId),$_.ExecutablePath,$_.CommandLine}") % int(port)
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True,
+                         timeout=25, creationflags=NOFLAGS, encoding="utf-8", errors="replace").stdout
+    mine = str(Path(tela_exe()).resolve()).lower()
+    found = []
+    for ln in out.splitlines():
+        p = ln.strip().split("|", 4)
+        if len(p) < 5 or not p[0].isdigit():
+            continue
+        pid, parent_alive, listening, exe, cmd = int(p[0]), p[1] == "1", p[2] == "1", p[3], p[4]
+        if pid == keep or pid == os.getpid():
+            continue
+        try:
+            same = str(Path(exe).resolve()).lower() == mine
+        except Exception:
+            same = False
+        if listening:
+            found.append((pid, f"还占着 tela 端口 {port}"))
+        elif same and " serve" in cmd and not parent_alive:
+            found.append((pid, "启动它的工作台已经关了"))
+    return found
+
+
+def kill_stale_tela(port, keep=None, quiet=False):
+    """结束旧后台残留的 tela.exe，否则两份模型一起占显存，生成会慢好几倍。返回清掉了几个。"""
+    n = 0
+    try:
+        for pid, why in stale_tela(port, keep):
+            r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15, creationflags=NOFLAGS)
+            if r.returncode == 0:
+                n += 1
+                log(f"发现旧后台残留的 tela（进程 {pid}，{why}），已结束，显存已让出")
+            else:
+                log(f"旧后台残留的 tela（进程 {pid}，{why}）结束不掉，请在任务管理器里手动结束 tela.exe")
+        if n:
+            time.sleep(1.5)      # 等显存真正放出来再加载新模型
+        elif not quiet:
+            log("检查过了：没有旧后台残留的 tela")
+    except Exception as e:
+        log(f"检查旧 tela 进程时出错：{e}")
+    return n
+
+
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+AUDIO_EXT = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+
+
+def kind_of(name):
+    ext = Path(name).suffix.lower()
+    if ext in IMAGE_EXT:
+        return "image"
+    if ext in VIDEO_EXT:
+        return "video"
+    if ext in AUDIO_EXT:
+        return "audio"
+    return "other"
+
+
+# ---------------------------------------------------------------- ffmpeg 工具
+
+def run(cmd, timeout=600):
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NOFLAGS)
+
+
+def probe(path):
+    """返回 {duration, width, height, fps, audio}。失败返回 {}。"""
+    try:
+        r = run(["ffprobe", "-v", "error", "-show_entries",
+                 "stream=codec_type,width,height,r_frame_rate:format=duration",
+                 "-of", "json", str(path)], timeout=30)
+        d = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
+    except Exception:
+        return {}
+    meta = {"audio": False}
+    for s in d.get("streams", []):
+        if s.get("codec_type") == "video" and "width" not in meta:
+            meta["width"], meta["height"] = s.get("width"), s.get("height")
+            try:
+                a, b = s.get("r_frame_rate", "0/1").split("/")
+                meta["fps"] = round(float(a) / float(b), 3) if float(b) else 0
+            except Exception:
+                pass
+        if s.get("codec_type") == "audio":
+            meta["audio"] = True
+    try:
+        meta["duration"] = round(float(d.get("format", {}).get("duration")), 3)
+    except Exception:
+        pass
+    return meta
+
+
+def make_poster(path, kind, at=None):
+    """给图片 / 视频生成 480 宽的 jpg 缩略图，放在 cache/。"""
+    out = CACHE / (Path(path).stem + ".jpg")
+    if out.exists():
+        return str(out)
+    try:
+        if kind == "video":
+            ss = "0.4" if at is None else str(at)
+            run(["ffmpeg", "-y", "-v", "error", "-ss", ss, "-i", str(path), "-frames:v", "1",
+                 "-vf", "scale=480:-2", "-q:v", "4", str(out)], timeout=60)
+            if not out.exists():
+                run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1",
+                     "-vf", "scale=480:-2", "-q:v", "4", str(out)], timeout=60)
+        elif kind == "image":
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vf", "scale='min(480,iw)':-2",
+                 "-q:v", "3", str(out)], timeout=60)
+    except Exception:
+        pass
+    return str(out) if out.exists() else None
+
+
+def make_strip(path, duration):
+    """视频时间轴用的横向缩略条：均匀取 10 帧拼成一张图。"""
+    out = CACHE / (Path(path).stem + "_strip.jpg")
+    if out.exists():
+        return str(out)
+    if not duration:
+        return None
+    n = 10
+    try:
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vf",
+             f"fps={n / max(duration, 0.1):.5f},scale=96:72:force_original_aspect_ratio=increase,crop=96:72,tile={n}x1",
+             "-frames:v", "1", "-q:v", "5", str(out)], timeout=300)
+    except Exception:
+        pass
+    return str(out) if out.exists() else None
+
+
+def recycle(path):
+    """删到回收站（可恢复）。"""
+    p = str(path).replace("'", "''")
+    ps = ("Add-Type -AssemblyName Microsoft.VisualBasic; "
+          f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{p}', 'OnlyErrorDialogs', 'SendToRecycleBin')")
+    run(["powershell", "-NoProfile", "-Command", ps], timeout=30)
+
+
+# ---------------------------------------------------------------- 素材库
+
+IDX_LOCK = threading.Lock()
+INDEX = load_json(INDEX_FILE, {})
+
+
+def save_index():
+    with IDX_LOCK:
+        save_json(INDEX_FILE, INDEX)
+
+
+def register_input(p: Path, name, kind, origin="upload"):
+    meta = probe(p) if kind in ("video", "image", "audio") else {}
+    poster = make_poster(p, kind)
+    strip = make_strip(p, meta.get("duration")) if kind == "video" else None
+    item = {"path": str(p), "name": name, "kind": kind, "meta": meta, "poster": poster, "strip": strip,
+            "origin": origin, "created": time.time()}
+    with IDX_LOCK:
+        INDEX[p.name] = item
+    save_index()
+    return item
+
+
+def backfill_index():
+    for p in sorted(INPUTS.iterdir()):
+        if p.is_file() and p.name not in INDEX and kind_of(p.name) != "other":
+            register_input(p, p.name, kind_of(p.name), origin="scan")
+
+
+threading.Thread(target=backfill_index, daemon=True).start()
+
+
+# ---------------------------------------------------------------- 模型扫描
+
+# tela 读不了的主模型：启动时报 “no tensor …” 的记下来，模型列表里标出来，下次直接拦住不再白等
+BAD_FILE = DATA / "unsupported_checkpoints.json"
+
+
+def bad_ckpts():
+    try:
+        return set(json.loads(BAD_FILE.read_text(encoding="utf-8")))
+    except Exception:
+        return set()
+
+
+def mark_bad(path):
+    s = bad_ckpts() | {Path(path).name}
+    try:
+        BAD_FILE.write_text(json.dumps(sorted(s), ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def bad_msg(path):
+    return (f"tela 读不了这个主模型：{Path(path).name}。tela 只能加载剪枝版（文件名一般带 pruned），这个是未剪枝的，只能在 ComfyUI 里用。"
+            "请在「模型」里换一个带 pruned 的。")
+
+
+_PRUNED = {}
+
+
+def is_pruned(path):
+    """tela 的加载器只认剪枝版：文件里要有 adaln_t_table（时间步查表）。只读文件头，结果按修改时间缓存。
+    读不出来时返回 True，不乱拦。"""
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_mtime, st.st_size)
+        if key not in _PRUNED:
+            import struct
+            with open(path, "rb") as fh:
+                n = struct.unpack("<Q", fh.read(8))[0]
+                head = fh.read(n) if n < 64 * 2**20 else b""
+            _PRUNED[key] = (b'adaln_t_table"' in head) if head else True
+        return _PRUNED[key]
+    except Exception:
+        return True
+
+
+def scan_models():
+    m = models_dir()
+    dm = m / "diffusion_models"
+    ckpts = []
+    bad = bad_ckpts()
+    if dm.is_dir():
+        for p in sorted(dm.rglob("*.safetensors"), key=lambda x: x.name.lower()):
+            rel = p.relative_to(dm).as_posix()
+            low = rel.lower()
+            if not any(k in low for k in ("h3", "minimax", "viggle", "dasiwa")) or "music3" in low:
+                continue
+            ckpts.append({"path": str(p), "name": p.name, "rel": rel, "gb": round(p.stat().st_size / 2**30, 1), "bad": p.name in bad or not is_pruned(p)})
+    loras = []
+    lr = m / "loras"
+    if lr.is_dir():
+        for p in sorted(lr.rglob("*.safetensors"), key=lambda x: x.name.lower()):
+            rel = p.relative_to(lr).as_posix()
+            low = rel.lower()
+            if low.startswith("h3/") or any(k in low for k in ("minimax_h3", "pika_h3", "pi_h3")):
+                loras.append({"file": rel, "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
+    return {"checkpoints": ckpts, "loras": loras}
+
+
+# ---------------------------------------------------------------- GPU 状态（后台采样）
+
+GPU = {"util": None, "mem_used": None, "mem_total": None, "name": ""}
+
+
+def gpu_sampler():
+    while True:
+        try:
+            r = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+                     "--format=csv,noheader,nounits"], timeout=10)
+            name, util, used, total = [x.strip() for x in r.stdout.decode().splitlines()[0].split(",")]
+            GPU.update(name=name.replace("NVIDIA GeForce ", ""), util=int(util),
+                       mem_used=int(used), mem_total=int(total))
+        except Exception:
+            pass
+        time.sleep(2)
+
+
+threading.Thread(target=gpu_sampler, daemon=True).start()
+
+
+# ---------------------------------------------------------------- tela serve 进程
+
+class TelaServe:
+    def __init__(self):
+        self.proc = None
+        self.profile = None
+        self.state = "stopped"       # stopped | starting | ready | error
+        self.error = ""
+        self.health = {}
+        self.log = deque(maxlen=600)
+        self.log_seq = 0
+        self.started_at = 0
+        self.lock = threading.RLock()
+
+    def _push(self, line):
+        self.log.append(line)
+        self.log_seq += 1
+        log(line, "tela")
+
+    def _reader(self, proc):
+        buf = b""
+        while True:
+            chunk = proc.stdout.read1(4096)
+            if not chunk:
+                break
+            buf += chunk
+            parts = re.split(rb"[\r\n]", buf)
+            buf = parts.pop()
+            for part in parts:
+                line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", part.decode("utf-8", "replace")).rstrip()
+                if line.strip():
+                    self._push(line)
+        if buf.strip():
+            self._push(buf.decode("utf-8", "replace"))
+
+    def start(self, checkpoint, loras):
+        with self.lock:
+            self.stop()
+            # 配套模型（文本编码器、VAE）名字不标准的先补上链接；真缺的直接说清楚缺哪个、放哪里
+            try:
+                _, miss = support_models(fix=True)
+            except Exception as e:
+                miss = []
+                log(f"检查配套模型时出错：{e}")
+            if miss:
+                self.state, self.error = "error", "模型不全，tela 没法启动。" + "；".join(miss)
+                self._push(self.error)
+                return False
+            cmd = [tela_exe(), "serve", "--models", str(models_dir()),
+                   "--checkpoint", checkpoint, "--lora", "none"]
+            for f, st, mode in map(lora_key, loras):
+                cmd += ["--lora", f"{f}:{st}" + (f":{mode}" if mode else "")]
+            self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
+            cmd += ["--spark", self.spark, "--preview", "off"]
+            if SETTINGS.get("vram_budget", "auto") != "auto":
+                cmd += ["--vram-budget", SETTINGS["vram_budget"]]
+            if SETTINGS.get("preload_codecs", "auto") in ("on", "off"):
+                cmd += ["--preload-codecs", SETTINGS["preload_codecs"]]
+            extra = (SETTINGS.get("extra_args") or "").split()
+            cmd += extra + ["--listen", f"127.0.0.1:{SETTINGS['tela_port']}"]
+            self._push("$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+            kill_stale_tela(SETTINGS["tela_port"], quiet=True)
+            try:
+                self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL, cwd=str(TELA_HOME),
+                                             env=dict(os.environ, NO_COLOR="1"), creationflags=NOFLAGS)
+                bind_child(self.proc)
+            except Exception as e:
+                self.state, self.error = "error", f"无法启动 tela：{e}"
+                return False
+            self.profile = (checkpoint, tuple(lora_key(l) for l in loras))
+            self.state, self.error, self.started_at = "starting", "", time.time()
+            threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        t0 = time.time()
+        while time.time() - t0 < 900:
+            proc = self.proc
+            if proc is None:
+                return False
+            if proc.poll() is not None:
+                with self.lock:
+                    self.state = "error"
+                    tail = list(self.log)[-3:]
+                    if any("no tensor" in x for x in tail):
+                        mark_bad(checkpoint)
+                        self.error = bad_msg(checkpoint)
+                    else:
+                        self.error = tela_fail_hint(tail) or ("tela 启动失败：" + " | ".join(tail))
+                return False
+            if self.fetch_health().get("ready"):
+                with self.lock:
+                    self.state = "ready"
+                return True
+            time.sleep(1)
+        with self.lock:
+            self.state, self.error = "error", "等待 tela 就绪超时"
+        return False
+
+    def stop(self):
+        with self.lock:
+            p, self.proc, self.profile, self.health = self.proc, None, None, {}
+            if p and p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=10)
+                except Exception:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            self.state = "stopped"
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def fetch_health(self):
+        try:
+            with urllib.request.urlopen(TELA_URL + "/health", timeout=2) as r:
+                self.health = json.loads(r.read().decode("utf-8"))
+                return self.health
+        except Exception:
+            return {}
+
+    def post(self, path, obj, timeout=None):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(TELA_URL + path, data=data, method="POST",
+                                     headers={"Content-Type": "application/json",
+                                              "Content-Length": str(len(data))})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read().decode("utf-8"))
+            except Exception:
+                return {"ok": False, "error": f"HTTP {e.code}"}
+
+
+TELA = TelaServe()
+
+
+# ---------------------------------------------------------------- 队列与历史
+
+HIST_LOCK = threading.Lock()
+HISTORY = load_json(HISTORY_FILE, [])
+
+
+def save_history():
+    with HIST_LOCK:
+        save_json(HISTORY_FILE, HISTORY)
+
+
+QUEUE = []
+QUEUE_LOCK = threading.Condition()
+CURRENT = {"job": None}
+
+
+def stage_from_log(lines, prev):
+    stage = prev
+    for line in lines:
+        low = line.lower()
+        if low.startswith(("stages ", "render ", "clip ")):
+            stage = "收尾"
+        elif "video_vae loaded" in low or low.startswith("decode"):
+            stage = "解码"
+        elif "sampl" in low or re.search(r"\bstep\s*\d+", low):
+            stage = "采样"
+        elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low:
+            stage = "编码" if stage in ("准备", "编码") else stage
+    return stage
+
+
+def trim_video(src, start, end, jid, need=None):
+    """截出交给 tela 的参考片段：统一成 24 帧/秒（和成片一致）。
+    need 是要生成的秒数，片段不够长时用最后一帧补足。临时文件放 cache/，不进素材库。"""
+    out = CACHE / f"trim_{time.strftime('%Y%m%d_%H%M%S')}_{jid[:6]}.mp4"
+    dur = max(0.2, float(end) - float(start))
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{float(start):.3f}", "-t", f"{dur:.3f}", "-i", str(src)]
+    if need:
+        # 末尾先补够，再按需要的长度截断：素材实际比标称短一点也不会缺帧
+        total = float(need) + 0.05
+        cmd += ["-vf", f"fps=24,tpad=stop_mode=clone:stop_duration={total:.3f}", "-af", "apad", "-t", f"{total:.3f}"]
+    else:
+        cmd += ["-vf", "fps=24"]
+    cmd += ["-c:v", "libx264", "-crf", "14", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", str(out)]
+    r = run(cmd, timeout=900)
+    if not out.exists():
+        raise RuntimeError("截取视频失败：" + r.stderr.decode("utf-8", "replace")[-200:])
+    return str(out)
+
+
+# ---------------------------------------------------------------- 提示词补齐（固定规则，不调用大模型）
+
+SIX_RE = re.compile(r"subject_definitions|detailed_description|retention_analysis", re.I)
+TRANSFER_RE = re.compile(r"动作迁移|迁移|做出|做.{0,24}动作|跳.{0,24}舞|舞蹈|模仿|照着.{0,24}(动|跳|做)|motion|dance", re.I)
+REPLACE_RE = re.compile(r"替换|换成|换为|换脸|换人|换掉|replace|swap", re.I)
+SCENE_RE = re.compile(r"(场景|背景|环境)[^。；;\n]{0,12}<Picture\s*(\d+)>|<Picture\s*(\d+)>[^。；;\n]{0,12}(场景|背景|环境)")
+
+
+# 人物替换的通用模板。2026-12-05 在 tela 上实测（HSA turbo v0.8 + pika 6 步，同一段素材、同一张人物图）：
+#   中文通用模板、英文一句话、tela 文档示例那种英文六段式，CFG 1 时全部原样照抄参考视频；
+#   下面这份英文模板 + CFG 1.5 + 反向提示词，两个种子都整段换成功，没有多出图里没有的配饰。
+#   模板里不写任何具体外观；提到“项链”“耳环”这类词会让成片凭空多出这些东西，所以只保留眼镜这一条。
+REPLACE_CFG = 1.5
+REPLACE_NEG = "the original performer from the guide video, unchanged face, unchanged clothes"      # 英文模板用
+REPLACE_NEG_ZH = "参考视频里原来的表演者，没有变化的脸，没有变化的衣服"
+REPLACE_MARK = "<Subject 1>：<Picture 1> 里的人物"      # 中文人物替换模板的开头，用来认出“这是自动补齐的人物替换”
+
+
+def replace_template_zh(text, extra_tags, audio, look="", scene_pic=None, env=""):
+    """人物替换的中文通用六段式。正文用中文；段名、<Picture n> 这类标签和 fully_preserved 这类关键字保持英文（H3 认的是这些）。"""
+    forced = audio == "forced"
+    lk = f"（{look}）" if look else ""
+    more = f"{extra_tags} 是同一个人的其他角度和远近，脸部细节以其中最清楚的那张脸为准。" if extra_tags else ""
+    snd = "声音来自 <Audio 1>。" if forced else ""
+    lip = "表情和对口型的说话" if audio != "none" else "和表情"
+    # 环境：scene_pic = 当场景图用的那张 <Picture n>；env = 环境页里填的文字。两样都没有就保留 <Video 1> 的背景
+    ev = f"（{env}）" if env else ""
+    new_bg = bool(scene_pic or env)
+    sp = f"<Picture {scene_pic}>" if scene_pic else ""
+    where = " <Subject 2> 的场景里" if scene_pic else f"新的场景里{ev}" if env else "<Video 1> 的同一个地点"
+    L = ["subject_definitions:",
+         f"{REPLACE_MARK}{lk}，和 <Video 1> 里原来的表演者不是同一个人。脸、脸型、眼睛、眉毛、鼻子、嘴唇、肤色、发型、头发长度，"
+         f"以及 <Picture 1> 里身上穿戴的一切都按 <Picture 1>，服装的款式和颜色完全一致。{more}"]
+    if scene_pic:
+        L.append(f"<Subject 2>：{sp} 里的场景{ev}，地点、布局、主要物件、材质、光线方向和颜色都按 {sp}。")
+    L += ["",
+          "summary:",
+          f"[reference generation] 一段新的视频：<Subject 1> 在{where}，做 <Video 1> 里表演者做的事。"
+          f"<Video 1> 里原来的表演者不出现，画面里只有 <Subject 1>，脸、头发、配饰和服装都是 <Picture 1> 的样子。{snd}",
+          "",
+          "retention_analysis:",
+          "<Subject 1> (throughout [Shot 1]): 脸、身份、发型、配饰、服装 fully_preserved from <Picture 1>."]
+    if scene_pic:
+        L.append(f"<Subject 2> (throughout [Shot 1]): 场景的地点、布局、物件、材质、光线和颜色 fully_preserved from {sp}.")
+    L.append("<Video 1> (throughout [Shot 1]): 只有身体动作、手势、转头、表情节奏、镜头取景和手里的道具 attribute_transfer from <Video 1>；原表演者的脸、发型、配饰、服装和 <Video 1> 原来的背景都不保留。"
+             if new_bg else
+             "<Video 1> (throughout [Shot 1]): 只有身体动作、手势、转头、表情节奏、镜头取景、背景和道具 attribute_transfer from <Video 1>；原表演者的脸、发型、配饰和服装不保留。")
+    if forced:
+        L.append("<Audio 1> (throughout [Shot 1]): 语音和节奏 fully_copy from <Audio 1>.")
+    L += ["",
+          "detailed_description:",
+          f"[Shot 1] 真人实拍镜头，取景和镜头运动与 <Video 1> 相同。画面里唯一的人物是 <Subject 1>{lk}，每一帧都和 <Picture 1> 一模一样："
+          "同样的脸和脸型，同样的发型和头发长度，穿戴着 <Picture 1> 里的全部服饰。"
+          "<Subject 1> 从第一帧到最后一帧都穿着和 <Picture 1> 同款同色的服装，身上的配饰和 <Picture 1> 里的一样，不多也不少。"
+          "<Video 1> 里表演者的脸、发型、配饰和衣服被完全替换，任何一帧都看不到。"
+          f"<Subject 1> 做出和 <Video 1> 里表演者相同的手势、姿态变化、{lip}，拿着同样的道具。"
+          + ((f"背景是 <Subject 2>：{sp} 里的地点、布局和物件{ev}。" if scene_pic else f"背景换成新的场景：{env}。")
+             + "<Video 1> 原来的背景任何一帧都看不到。场景的光照在 <Subject 1> 的皮肤、头发和衣服上，亮度、色调和影子都和场景一致，像是在现场一起拍下来的。"
+             if new_bg else "背景、物件和光线都是 <Video 1> 的，<Subject 1> 的受光与之匹配。")
+          + "真实画质，皮肤有自然纹理。",
+          f"用户要求：{text}",
+          "",
+          "overall_soundscape: " + ("与 <Audio 1> 完全一致，口型同步。" if forced
+                                    else "现场自然环境声，与动作同步。" if audio == "generate" else "N/A"),
+          "",
+          "non_diegetic_music: N/A"]
+    return "\n".join(L)
+
+
+def look_zh(look):
+    """外貌卡片里填的内容拼成一句自然的中文：女人，深棕色波波头，上身穿针织开衫，下身穿百褶裙，配饰有蝴蝶结发箍，过膝袜。"""
+    if not isinstance(look, dict):
+        return ""
+    g = lambda k: re.sub(r"[<>\r\n（）()]+", " ", str(look.get(k) or "")).strip()[:80]
+    who, hair, color, top, bottom, acc, other = (g(k) for k in ("who", "hair", "hairColor", "top", "bottom", "acc", "other"))
+    parts = [who]
+    if hair or color:
+        human = not who or re.search(r"[人孩男女]", who)      # 猫、狗、机器人这类不说“头发”
+        parts.append(color + (hair or ("头发" if human else "毛发")) if color else hair)
+    if top:
+        parts.append("上身穿" + top)
+    if bottom:
+        parts.append("下身穿" + bottom)
+    if acc:
+        parts.append("配饰有" + acc)
+    parts.append(other)
+    return "，".join(x for x in parts if x)
+
+
+def env_zh(look):
+    """环境页里填的内容拼成一句：医院病房，黄昏，晴天，柔和的窗光，温馨的氛围，白墙。"""
+    if not isinstance(look, dict):
+        return ""
+    g = lambda k: re.sub(r"[<>\r\n（）()]+", " ", str(look.get(k) or "")).strip()[:80]
+    place, time_, weather, light, mood, other = (g(k) for k in ("place", "time", "weather", "light", "mood", "envOther"))
+    if mood and not re.search(r"氛围|感$|风$|风格", mood):
+        mood += "的氛围"
+    return "，".join(x for x in (place, time_, weather, light, mood, other) if x)
+
+
+def replace_template(text, extra_tags, audio, scene_pic=None, env=""):
+    forced = audio == "forced"
+    more = (f" {extra_tags} show the same person from other angles and distances; take the facial details from the clearest face among them."
+            if extra_tags else "")
+    snd = " Soundtrack from <Audio 1>." if forced else ""
+    lip = "expressions, and lip-synced speech" if audio != "none" else "and expressions"
+    L = ["subject_definitions:",
+         "<Subject 1>: The person shown in <Picture 1>, a different person from the performer in <Video 1>, keeping the exact face, face shape, eyes, eyebrows, nose, lips, skin tone, hairstyle, hair length, and everything worn in <Picture 1>, with the outfit in its exact color." + more,
+         "",
+         "summary:",
+         "[reference generation] A new video of <Subject 1> " + (f"in the scene shown in <Picture {scene_pic}>" if scene_pic else f"in a new setting ({env})" if env else "in the same place as <Video 1>") + ", doing what the performer in <Video 1> does. The performer of <Video 1> does not appear; only <Subject 1> appears, with the face, hair, accessories, and outfit of <Picture 1>." + snd,
+         "",
+         "retention_analysis:",
+         "<Subject 1> (throughout [Shot 1]): face, identity, hairstyle, accessories, and outfit fully_preserved from <Picture 1>.",
+         "<Video 1> (throughout [Shot 1]): only body motion, gestures, head turns, expression timing, camera framing, background, and props attribute_transfer from <Video 1>; the performer's face, hairstyle, accessories, and clothing are not kept."]
+    if forced:
+        L.append("<Audio 1> (throughout [Shot 1]): speech and timing fully_copy from <Audio 1>.")
+    L += ["",
+          "detailed_description:",
+          "[Shot 1] Live-action shot with the same framing and camera motion as <Video 1>. The only person on screen is <Subject 1>, looking exactly like <Picture 1> in every frame: the same face and face shape, the same hairstyle and hair length, and wearing everything that is worn in <Picture 1>. "
+          "From the first frame to the last, <Subject 1> wears the same outfit in the same color and exactly the same accessories as in <Picture 1>, nothing added. "
+          "The face, hairstyle, accessories, and clothes of the performer in <Video 1> are completely replaced and are not visible in any frame. "
+          f"<Subject 1> makes the same gestures, posture shifts, {lip} as the performer in <Video 1>, holding the same props. "
+          + ((f"The background is the scene shown in <Picture {scene_pic}>" + (f" ({env})" if env else "") if scene_pic else f"The background is a new setting: {env}")
+             + "; the original background of <Video 1> is not visible in any frame, and <Subject 1> is lit to match the new scene. "
+             if (scene_pic or env) else "The background, objects, and lighting are those of <Video 1>, and <Subject 1> is lit to match them. ")
+          + "Realistic footage with natural skin texture.",
+          f"User request: {text}",
+          "",
+          "overall_soundscape: " + ("Matches <Audio 1> verbatim with synchronized lip motion." if forced
+                                    else "Natural on-location sound synchronized with the action." if audio == "generate" else "N/A"),
+          "",
+          "non_diegetic_music: N/A"]
+    return "\n".join(L)
+
+
+LOOK_FIELDS = [("who", "subject", "类型"), ("hair", "hairstyle", "发型"), ("hairColor", "hair color", "发色"),
+               ("top", "top", "上衣"), ("bottom", "bottom", "下装"), ("acc", "accessories", "配饰"), ("other", "other details", "其他")]
+
+
+def look_text(look, zh=False):
+    """把用户在人物图卡片里填的外貌（类型、发型、发色、上衣、下装、配饰…）拼成一句，原样带进补齐模板。没填返回空串。"""
+    if not isinstance(look, dict):
+        return ""
+    parts = []
+    for key, en, cn in LOOK_FIELDS:
+        v = re.sub(r"[<>\r\n]+", " ", str(look.get(key) or "")).strip()[:80]
+        if v:
+            parts.append(f"{cn}：{v}" if zh else f"{en}: {v}")
+    return ("，" if zh else "; ").join(parts)
+
+
+def expand_prompt(tab, req, looks=None):
+    """补齐成六段式，并把人物图上填写的外貌带进去。looks 按 <Picture 1>、<Picture 2>… 的顺序。"""
+    looks = [x if isinstance(x, dict) else None for x in (looks or [])]
+    look = next((x for x in looks if look_zh(x)), None)
+    # 场景图：环境页里打开了「背景用这张图」的那张（第一张固定是人物图）。环境文字优先用场景图上填的
+    scene_pic = next((i + 1 for i, x in enumerate(looks) if i and x and x.get("scene")), None)
+    env = env_zh(looks[scene_pic - 1]) if scene_pic else ""
+    env = env or next((env_zh(x) for x in looks if env_zh(x)), "")
+    full = _expand_prompt(tab, req, look_zh(look), scene_pic, env)
+    if not full or not look:
+        return full
+    en, zh = look_text(look), look_zh(look)
+    for a, b in (("The person shown in <Picture 1>,", f"The person shown in <Picture 1> ({en}),"),
+                 ("The only person on screen is <Subject 1>,", f"The only person on screen is <Subject 1> ({en}),"),
+                 ("<Subject 1> 是 <Picture 1> 中的目标人物", f"<Subject 1> 是 <Picture 1> 中的目标人物（{zh}）")):
+        full = full.replace(a, b, 1)
+    return full
+
+
+def _expand_prompt(tab, req, look="", scene_from_card=None, env=""):
+    """把一句话的人物替换 / 动作迁移提示词，按通用规则补齐成 H3 Ref2VA 的六段式。
+    不满足条件（不是人物替换页、已经是六段式、缺人物图或参考视频）时返回 None，原样发送。"""
+    text = (req.get("prompt") or "").strip()
+    if tab != "ref" or not text or SIX_RE.search(text):
+        return None
+    kinds = [kind_of(str(r).rsplit(":", 1)[0] if re.search(r":[\dx.]+(mp)?$", str(r), re.I) else str(r)) for r in req.get("refs") or []]
+    npic, nvid = kinds.count("image"), kinds.count("video")
+    if not npic or not nvid:
+        return None
+    audio = req.get("audio") or "forced"
+    forced = audio == "forced"
+    transfer = bool(TRANSFER_RE.search(text)) and not REPLACE_RE.search(text)
+    scene_pic = None
+    if transfer and npic >= 2:
+        m = SCENE_RE.search(text)
+        if m:
+            n = int(m.group(2) or m.group(3))
+            if 2 <= n <= npic:
+                scene_pic = n
+    if scene_from_card and 2 <= scene_from_card <= npic:
+        scene_pic = scene_from_card
+    person_pics = [i for i in range(1, npic + 1) if i != scene_pic]
+    extra = [i for i in person_pics if i != 1]
+    extra_tags = "、".join(f"<Picture {i}>" for i in extra)
+    pics_all = "、".join(f"<Picture {i}>" for i in person_pics)
+    if not transfer:
+        if SETTINGS.get("fill_lang") == "en":
+            return replace_template(text, extra_tags, audio, scene_pic, env)
+        return replace_template_zh(text, extra_tags, audio, look, scene_pic, env)
+    L = []
+    # ---- subject_definitions
+    L.append("subject_definitions:")
+    s1 = "<Subject 1> 是 <Picture 1> 中的目标人物：脸、五官、发型、发饰、身材比例、全身服装、配饰和鞋全部按 <Picture 1>。"
+    if extra:
+        s1 += f"{extra_tags} 是同一个人的补充参考，提供脸部特写和其他角度的细节，五官以其中最清楚的那张脸为准。"
+    L.append(s1)
+    L.append("<Subject 2> 是 <Video 1> 中原来那个主要人物完整的身体动作、姿势和面部表演，由 <Subject 1> 完成。")
+    if scene_pic:
+        L.append(f"<Subject 3> 是 <Picture {scene_pic}> 里的场景" + (f"（{env}）" if env else "") + f"：地点、布局、主要物件、材质、光线方向和颜色全部按 <Picture {scene_pic}>。")
+    if forced:
+        L.append("<Audio 1> 是 <Video 1> 的同步原声。")
+    L.append("")
+    # ---- summary
+    L.append("summary:")
+    reuse = " + audio reuse" if forced else ""
+    if not transfer:
+        L.append(f"[video editing{reuse}] 把 <Video 1> 里的主要人物换成 <Subject 1>，动作和表情跟随原片，人物每一刻的色调都和原片画面一致，场景和镜头保留原片。")
+    elif scene_pic:
+        L.append(f"[reference generation{reuse}] <Subject 1> 在 <Subject 3> 的场景里完成 <Video 1> 里的动作，机位、景别和运镜跟随 <Video 1>，人物的光线和色调跟场景一致。")
+    else:
+        L.append(f"[reference generation{reuse}] <Subject 1> 在新的场景里完成 <Video 1> 里的动作，机位、景别和运镜跟随 <Video 1>，人物的光线和色调跟场景一致。")
+    L.append("")
+    # ---- retention_analysis
+    L.append("retention_analysis:")
+    if not transfer:
+        L.append(f"<Subject 1>: fully_preserved - 长相、脸型、发型、发饰、身材、服装、配饰和鞋全部来自 {pics_all}，整体色调和受光融入 <Video 1>。")
+        L.append("<Video 1>: weak_reference - 场景、其他人物、道具、光线、色调、机位、景别、运镜和节奏。")
+        L.append("<Subject 2>: attribute_transfer - 原片的动作、姿势、表情、视线和嘴型由 <Subject 1> 完成，原人物的脸、五官、发型、服装和配饰都不保留。")
+    else:
+        L.append(f"<Subject 1>: fully_preserved - 长相、脸型、发型、发饰、身材、服装、配饰和鞋全部来自 {pics_all}，受光和色调融入场景。")
+        if scene_pic:
+            L.append(f"<Subject 3>: fully_preserved - 场景的布局、物件、材质、光线和颜色来自 <Picture {scene_pic}>。")
+        L.append("<Subject 2>: attribute_transfer - 原片的动作、姿势、表情、视线和节奏由 <Subject 1> 完成，原人物的脸、发型、服装和原片的场景都不保留。")
+        L.append("<Video 1>: weak_reference - 机位、景别、构图、运镜和动作时间。")
+    if forced:
+        L.append("<Audio 1>: partially_copy - 原片的声音。")
+    L.append("")
+    # ---- detailed_description
+    L.append("detailed_description:")
+    lip = "嘴型配合 <Audio 1>，" if forced else ""
+    if not transfer:
+        L.append("[Shot 1] 从这个镜头的第一帧起，<Video 1> 里的主要人物就是 <Subject 1>，从头到脚都是 <Picture 1> 里的样子，看不到的背面和被遮挡的部分按 <Picture 1> 补全。"
+                 "原人物的脸、五官、发型、上衣、下装、鞋和配饰全部不保留，换成 <Subject 1> 的脸、五官、发型、发饰、上衣、下装、鞋和配饰。"
+                 "人物在画面里很小的时候，轮廓是 <Subject 1> 的发型和服装；脸部特写时，脸就是 <Picture 1> 里那张脸。人物手里拿的东西照原片。")
+        L.append(f"动作跟随原片：走路、转身、坐下、抬手、跳跃和停下都按原片的姿势和时间。表情、眉眼、眨眼、视线和嘴型逐刻跟随原片，{lip}转头和换角度时保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。")
+        L.append("<Subject 1> 每一刻的颜色、明暗、饱和度和受光方向，都和人物所在位置的原片画面相同。服装的款式和本来的颜色按 <Picture 1>，只是按每一刻的环境色压暗、变色，跟周围画面融成一体，像是在原片现场一起拍下来的。"
+                 "场景、其他人物、光线、景别和运镜保留原片。真实画质，皮肤有自然纹理。")
+    else:
+        where = "<Subject 3> 的场景，布局、物件和光线都按它来" if scene_pic else f"这样的场景：{env}" if env else "下面“用户的要求”里写的场景；没有写场景时，用 <Picture 1> 里人物所在的环境"
+        L.append(f"[Shot 1] 从第一帧起，画面是{where}。<Subject 1> 从头到脚都是 <Picture 1> 里的样子，看不到的背面按 <Picture 1> 补全。人物在画面里的位置、大小和机位跟 <Video 1> 一样。")
+        L.append(f"动作跟随原片：走路、转身、抬手、跳跃、舞步和停下都按 <Video 1> 的姿势、节奏和时间。表情、视线和嘴型逐刻跟随原片，{lip}保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。")
+        L.append("场景的光照在人物的皮肤、头发和每件衣服上，人物的亮度、色调和影子跟场景一致，像是在现场一起拍下来的。运镜跟随 <Video 1>。真实画质，皮肤有自然纹理。")
+    L.append(f"用户的要求：{text}")
+    L.append("")
+    # ---- 声音
+    L.append("overall_soundscape:")
+    L.append("<Audio 1> 的原声。" if forced else ("和画面动作同步的现场环境声。" if audio == "generate" else "无。"))
+    L.append("")
+    L.append("non_diegetic_music:")
+    L.append("<Audio 1> 里的配乐，保持原片的时间。" if forced else "无。")
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- 生成参数写进成片 / 从成片读回
+
+META_KEY = "tela_webui"
+
+
+def png_text_write(path: Path, text):
+    import struct, zlib
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    body = META_KEY.encode("latin-1") + b"\0\0\0\0\0" + text.encode("utf-8")       # iTXt：不压缩，UTF-8
+    chunk = struct.pack(">I", len(body)) + b"iTXt" + body + struct.pack(">I", zlib.crc32(b"iTXt" + body) & 0xffffffff)
+    i = data.rfind(b"IEND") - 4
+    if i < 8:
+        return False
+    tmp = path.with_name(path.stem + "_meta" + path.suffix)
+    tmp.write_bytes(data[:i] + chunk + data[i:])
+    os.replace(tmp, path)
+    return True
+
+
+def png_text_read(path: Path):
+    import struct
+    data = path.read_bytes()
+    pos = 8
+    while pos + 8 <= len(data):
+        n, typ = struct.unpack(">I", data[pos:pos + 4])[0], data[pos + 4:pos + 8]
+        body = data[pos + 8:pos + 8 + n]
+        if typ == b"iTXt" and body.startswith(META_KEY.encode() + b"\0"):
+            return body[len(META_KEY) + 5:].decode("utf-8", "replace")
+        if typ == b"IEND":
+            break
+        pos += 12 + n
+    return None
+
+
+def out_crf():
+    try:
+        return max(0, min(51, int(SETTINGS.get("crf", 12))))
+    except Exception:
+        return 12
+
+
+def write_meta(out: Path, meta, cut=None):
+    """把这次生成的全部参数写进成片：mp4 写在 comment 标签里，png 写在 iTXt 块里。需要裁尾巴时一并做。"""
+    text = json.dumps({META_KEY: meta}, ensure_ascii=False, separators=(",", ":"))
+    if out.suffix.lower() == ".png":
+        return png_text_write(out, text)
+    tmp = out.with_name(out.stem + "_tmp" + out.suffix)
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(out)]
+    if cut:
+        # H3 只能生成 17k+5 帧，多出的尾巴在这里裁掉。直接复制码流会多带一两帧，所以画面按帧数重新编码，声音原样复制
+        n = max(1, round(float(cut) * 24))
+        cmd += ["-frames:v", str(n), "-t", f"{n / 24:.4f}", "-c:v", "libx264", "-crf", str(out_crf()), "-preset", "medium",
+                "-pix_fmt", "yuv420p", "-c:a", "copy"]
+    else:
+        cmd += ["-c", "copy"]
+    cmd += ["-map_metadata", "0", "-metadata", "comment=" + text, "-movflags", "+faststart", str(tmp)]
+    run(cmd, timeout=600)
+    if tmp.exists() and tmp.stat().st_size > 1024:
+        os.replace(tmp, out)
+        return True
+    tmp.unlink(missing_ok=True)
+    return False
+
+
+def read_meta(path: Path):
+    try:
+        if path.suffix.lower() == ".png":
+            text = png_text_read(path)
+        else:
+            r = run(["ffprobe", "-v", "error", "-show_entries", "format_tags=comment", "-of", "json", str(path)], timeout=30)
+            text = (json.loads(r.stdout.decode("utf-8", "replace") or "{}").get("format", {}).get("tags", {}) or {}).get("comment")
+        meta = json.loads(text).get(META_KEY) if text else None
+    except Exception:
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def lora_key(lo):
+    mode = lo.get("mode") if lo.get("mode") in ("fold", "branch", "ref") else ""
+    return (lo["file"], float(lo["strength"]), mode)
+
+
+def run_job(job):
+    job["status"] = "running"
+    job["started_at"] = time.time()
+    req = dict(job["request"])
+    names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "img": "生图"}
+    log(f"开始任务 {job['id'][:6]} · {names.get(job['tab'], job['tab'])} · {req.get('frames') or 1} 帧 · {req.get('size') or '跟随素材'}")
+    log("提示词：" + (req.get("prompt") or "").replace("\n", " ")[:120])
+    trim = job.get("trim")
+    if trim and trim.get("path"):
+        job["stage"] = "截取视频"
+        log(f"截取参考视频 {float(trim['start']):.1f}–{float(trim['end']):.1f}s")
+        new = trim_video(trim["path"], trim["start"], trim["end"], job["id"], trim.get("need"))
+        req["refs"] = [new if r == trim["path"] else r for r in req.get("refs", [])]
+    prof = job["profile"]
+    want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
+    spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
+    if not TELA.alive() or TELA.profile != want or TELA.state != "ready" or getattr(TELA, "spark", "on") != spark_now:
+        job["stage"] = "加载模型"
+        log("加载模型 " + Path(prof["checkpoint"]).name + "".join(f" + {Path(l['file']).name}:{l['strength']}" for l in prof["loras"]))
+        if Path(prof["checkpoint"]).name in bad_ckpts() or not is_pruned(prof["checkpoint"]):
+            raise RuntimeError(bad_msg(prof["checkpoint"]))
+        if not TELA.start(prof["checkpoint"], prof["loras"]):
+            raise RuntimeError(TELA.error or "tela 启动失败")
+    if job.get("cancel"):
+        raise RuntimeError("已取消")
+    if job.get("expand"):
+        full = expand_prompt(job["tab"], req, job.get("looks"))
+        if full:
+            req["prompt"] = full
+            job["prompt_sent"] = full
+            zh_tpl = full.startswith("subject_definitions:\n" + REPLACE_MARK)
+            if zh_tpl or full.startswith("subject_definitions:\n<Subject 1>: The person shown in"):
+                # 人物替换：CFG 1 时模型会照抄参考视频，把引导强度提到 1.5 并配一句反向提示词（采样时间约翻倍）
+                if req.get("cfg") in (None, ""):
+                    req["cfg"] = REPLACE_CFG
+                    log(f"人物替换：没有指定 CFG，自动设为 {REPLACE_CFG}（CFG 1 会照抄原片）")
+                try:
+                    cur = float(req.get("cfg") or 1)
+                except Exception:
+                    cur = 1.0
+                if cur > 1.0 and not (req.get("prompt_neg") or "").strip():
+                    req["prompt_neg"] = REPLACE_NEG_ZH if zh_tpl else REPLACE_NEG
+    # tela 的分窗口（MultiDiffusion）不支持 CFG 大于 1：片段比一个窗口长时，CFG 固定为 1，反向提示词也用不上
+    try:
+        windowed = int(req.get("window_frames") or 0) > 0 and int(req.get("frames") or 0) > int(req.get("window_frames") or 0)
+    except Exception:
+        windowed = False
+    if windowed:
+        try:
+            over = float(req.get("cfg") or 1) > 1.0
+        except Exception:
+            over = False
+        if over:
+            log(f"开了长视频分窗口：tela 分窗口时不支持 CFG 大于 1，已把 CFG {req.get('cfg')} 改成 1")
+        req["cfg"] = 1
+        req.pop("prompt_neg", None)
+    job["stage"] = "编码"
+    job["render_started"] = time.time()
+    job["log_start"] = TELA.log_seq
+    ext = ".png" if job["tab"] == "img" else ".mp4"
+    out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}{ext}"
+    req["out"] = str(out)
+    if ext == ".mp4" and "crf" not in req:
+        # 要裁尾巴的：tela 先无损出片，裁的时候按设置的 CRF 只压这一遍；不用裁的：tela 直接按设置的 CRF 出片
+        req["crf"] = 0 if job.get("cut") else out_crf()
+    job["request_sent"] = req
+    log("已发给 tela，开始生成…")
+    res = TELA.post("/render", req)
+    if job.get("cancel"):
+        raise RuntimeError("已取消")
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error") or "tela 返回失败")
+    job["result"] = res
+    if out.exists():
+        job["stage"] = "收尾"
+        meta = {"v": 1, "tab": job["tab"], "prompt": job["request"].get("prompt"), "prompt_sent": job.get("prompt_sent"),
+                "expand": bool(job.get("expand")), "request": {k: v for k, v in req.items() if k != "out"},
+                "profile": prof, "trim": job.get("trim"), "cut": job.get("cut"), "form": job.get("form"),
+                "result": res, "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            if job.get("cut") and ext == ".mp4":
+                log(f"裁到选区长度 {float(job['cut']):.2f}s，并写入生成参数")
+            write_meta(out, meta, job.get("cut") if ext == ".mp4" else None)
+        except Exception as e:
+            log(f"写入生成参数失败：{e}")
+    job["out"] = str(out)
+    job["out_meta"] = probe(out)
+    job["poster"] = make_poster(out, "image" if ext == ".png" else "video")
+
+
+def worker():
+    while True:
+        with QUEUE_LOCK:
+            while not QUEUE:
+                QUEUE_LOCK.wait()
+            job = QUEUE.pop(0)
+            CURRENT["job"] = job
+        try:
+            run_job(job)
+            job["status"] = "done"
+            log(f"完成 {job['id'][:6]} · 用时 {time.time() - job['started_at']:.0f} 秒 · {Path(job.get('out') or '').name}")
+        except Exception as e:
+            job["status"] = "cancelled" if job.get("cancel") else "failed"
+            job["error"] = str(e)
+            log(("已取消 " if job.get("cancel") else "失败 ") + f"{job['id'][:6]} · {e}")
+        job["finished_at"] = time.time()
+        job["stage"] = ""
+        with QUEUE_LOCK:
+            CURRENT["job"] = None
+        rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
+                                       "request_sent", "out", "out_meta", "poster", "result",
+                                       "created_at", "started_at", "render_started", "finished_at")}
+        rec["star"] = False
+        with HIST_LOCK:
+            HISTORY.insert(0, rec)
+        save_history()
+
+
+threading.Thread(target=worker, daemon=True).start()
+
+
+def job_brief(job):
+    now = time.time()
+    req = job["request"]
+    return {
+        "id": job["id"], "tab": job["tab"], "status": job["status"], "stage": job.get("stage", ""),
+        "prompt": req.get("prompt", "")[:120], "frames": req.get("frames"), "size": req.get("size"),
+        "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
+        "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
+        "thumb": job.get("thumb"),
+    }
+
+
+# ---------------------------------------------------------------- HTTP
+
+def safe_file(path_str):
+    try:
+        p = Path(path_str).resolve()
+    except Exception:
+        return None
+    for base in (INPUTS.resolve(), OUTPUTS.resolve(), CACHE.resolve()):
+        if base in p.parents:
+            return p if p.is_file() else None
+    return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "telaWebUI/2.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n else b""
+
+    def read_json(self):
+        try:
+            return json.loads(self.read_body().decode("utf-8") or "{}")
+        except Exception:
+            return {}
+
+    def send_file(self, p: Path, download=False):
+        size = p.stat().st_size
+        ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        if p.suffix == ".js":
+            ctype = "text/javascript; charset=utf-8"
+        elif p.suffix in (".css", ".html"):
+            ctype += "; charset=utf-8"
+        rng = self.headers.get("Range")
+        start, end, code = 0, size - 1, 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                    if m.group(2):
+                        end = min(int(m.group(2)), size - 1)
+                elif m.group(2):
+                    start = max(0, size - int(m.group(2)))
+                code = 206
+        if start > end:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.end_headers()
+            return
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if p.parent == STATIC or STATIC in p.parents:
+            self.send_header("Cache-Control", "no-cache")
+        if download:
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(p.name))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with open(p, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            pass
+
+    # --------------------------------------------------------- GET
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        path, q = u.path, urllib.parse.parse_qs(u.query)
+        if path in ("/", "/index.html"):
+            return self.send_file(STATIC / "index.html")
+        if path.startswith("/static/"):
+            p = (STATIC / urllib.parse.unquote(path[len("/static/"):])).resolve()
+            if STATIC.resolve() in p.parents and p.is_file():
+                return self.send_file(p)
+            return self.send_json({"ok": False, "error": "not found"}, 404)
+        if path == "/file":
+            p = safe_file(q.get("path", [""])[0])
+            if p:
+                return self.send_file(p, download=q.get("dl", ["0"])[0] == "1")
+            return self.send_json({"ok": False, "error": "not found"}, 404)
+        if path == "/api/config":
+            return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
+        if path == "/api/settings":
+            return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA),
+                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note()})
+        if path == "/api/busy":
+            return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
+        if path == "/api/update":
+            return self.send_json(UPDATER.snapshot())
+        if path == "/api/status":
+            return self.send_json(self.status())
+        if path == "/api/log":
+            return self.send_json({"ok": True, "lines": list(TELA.log)[-300:]})
+        if path == "/api/history":
+            with HIST_LOCK:
+                items = list(HISTORY[:500])
+            return self.send_json({"ok": True, "items": items})
+        if path == "/api/inputs":
+            with IDX_LOCK:
+                items = [v for v in INDEX.values() if Path(v["path"]).is_file()]
+            items.sort(key=lambda x: x.get("created", 0), reverse=True)
+            return self.send_json({"ok": True, "items": items[:400]})
+        return self.send_json({"ok": False, "error": "not found"}, 404)
+
+    def status(self):
+        if TELA.alive() and TELA.state == "ready" and not CURRENT["job"]:
+            TELA.fetch_health()
+        if TELA.state in ("ready", "starting") and not TELA.alive():
+            TELA.state, TELA.error = "error", "tela serve 意外退出"
+        cur = CURRENT["job"]
+        brief = None
+        if cur:
+            brief = job_brief(cur)
+            lines = list(TELA.log)
+            if cur.get("render_started"):
+                new = TELA.log_seq - cur.get("log_start", TELA.log_seq)
+                if new > 0:
+                    cur["stage"] = stage_from_log(lines[-min(new, len(lines)):], cur.get("stage", "编码"))
+                brief["stage"] = cur["stage"]
+            brief["last_log"] = lines[-1] if lines else ""
+        with QUEUE_LOCK:
+            queued = [job_brief(j) for j in QUEUE]
+        prof = TELA.profile
+        return {
+            "ok": True,
+            "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health,
+                     "checkpoint": Path(prof[0]).name if prof else "",
+                     "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
+                     "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
+            "gpu": GPU, "current": brief, "queue": queued,
+        }
+
+    # --------------------------------------------------------- POST
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        h = getattr(self, "post_" + path.strip("/").replace("/", "_"), None)
+        if not h:
+            return self.send_json({"ok": False, "error": "not found"}, 404)
+        try:
+            return h()
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)}, 500)
+
+    def post_api_upload(self):
+        name = urllib.parse.unquote(self.headers.get("X-Filename") or "file.bin")
+        ext = Path(name).suffix.lower() or ".bin"
+        data = self.read_body()
+        if not data:
+            return self.send_json({"ok": False, "error": "空文件"}, 400)
+        p = INPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
+        p.write_bytes(data)
+        return self.send_json({"ok": True, **register_input(p, name, kind_of(name))})
+
+    def post_api_inputs_delete(self):
+        p = safe_file(self.read_json().get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "文件不存在"}, 404)
+        with IDX_LOCK:
+            INDEX.pop(p.name, None)
+        save_index()
+        recycle(p)
+        return self.send_json({"ok": True})
+
+    def post_api_frame(self):
+        """从视频截一帧做成图片素材。at = first | last | 秒数"""
+        body = self.read_json()
+        src = safe_file(body.get("path", ""))
+        if not src:
+            return self.send_json({"ok": False, "error": "视频不存在"}, 404)
+        at = body.get("at", "last")
+        out = INPUTS / f"frame_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+        if at == "last":
+            run(["ffmpeg", "-y", "-v", "error", "-sseof", "-0.25", "-i", str(src), "-update", "1", "-q:v", "1", str(out)])
+        else:
+            ss = "0" if at == "first" else f"{float(at):.3f}"
+            run(["ffmpeg", "-y", "-v", "error", "-ss", ss, "-i", str(src), "-frames:v", "1", str(out)])
+        if not out.exists():
+            return self.send_json({"ok": False, "error": "截帧失败"}, 500)
+        label = {"first": "首帧", "last": "末帧"}.get(at, f"{float(at):.1f}s")
+        return self.send_json({"ok": True, **register_input(out, f"{label} · {src.name}", "image", origin="frame")})
+
+    def post_api_serve_start(self):
+        body = self.read_json()
+        ck = body.get("checkpoint")
+        if not ck or not Path(ck).is_file():
+            return self.send_json({"ok": False, "error": "主模型文件不存在"}, 400)
+        if CURRENT["job"]:
+            return self.send_json({"ok": False, "error": "有任务正在运行"}, 409)
+        threading.Thread(target=TELA.start, args=(ck, body.get("loras") or []), daemon=True).start()
+        return self.send_json({"ok": True})
+
+    def post_api_serve_stop(self):
+        cur = CURRENT["job"]
+        if cur:
+            cur["cancel"] = True
+        TELA.stop()
+        return self.send_json({"ok": True})
+
+    def post_api_free(self):
+        if not TELA.alive():
+            return self.send_json({"ok": False, "error": "tela 没有运行"}, 400)
+        if CURRENT["job"]:
+            return self.send_json({"ok": False, "error": "有任务正在运行"}, 409)
+        return self.send_json(TELA.post("/free", {}, timeout=60))
+
+    def post_api_jobs(self):
+        body = self.read_json()
+        tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
+        if tab not in ("ref", "fl", "t2v", "img"):
+            return self.send_json({"ok": False, "error": "未知页面"}, 400)
+        if not (req.get("prompt") or "").strip():
+            return self.send_json({"ok": False, "error": "提示词不能为空"}, 400)
+        if not prof.get("checkpoint") or not Path(prof["checkpoint"]).is_file():
+            return self.send_json({"ok": False, "error": "主模型文件不存在"}, 400)
+        for p in list(req.get("refs") or []) + [req.get("first_frame"), req.get("last_frame")]:
+            if p and not Path(p).is_file():
+                return self.send_json({"ok": False, "error": f"素材不存在：{Path(p).name}"}, 400)
+        job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
+               "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
+               "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time()}
+        with QUEUE_LOCK:
+            QUEUE.append(job)
+            QUEUE_LOCK.notify()
+            n = len(QUEUE) + (1 if CURRENT["job"] else 0)
+        log(f"收到任务 {job['id'][:6]}" + (f"，排在第 {n} 个" if n > 1 else ""))
+        return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_expand(self):
+        """预览：这句提示词会被补齐成什么样。"""
+        body = self.read_json()
+        full = expand_prompt(body.get("tab"), body.get("request") or {}, body.get("looks"))
+        return self.send_json({"ok": True, "prompt": full})
+
+    def post_api_meta(self):
+        """读成片里记录的生成参数。传 path（outputs 里的文件），或者直接把文件作为请求体传上来。"""
+        name = urllib.parse.unquote(self.headers.get("X-Filename") or "")
+        tmp = None
+        if name:
+            data = self.read_body()
+            tmp = CACHE / f"meta_{uuid.uuid4().hex[:8]}{Path(name).suffix.lower() or '.mp4'}"
+            tmp.write_bytes(data)
+            p = tmp
+        else:
+            p = safe_file(self.read_json().get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "文件不存在"}, 404)
+        try:
+            meta = read_meta(p)
+        finally:
+            if tmp:
+                tmp.unlink(missing_ok=True)
+        if not meta:
+            return self.send_json({"ok": False, "error": "这个文件里没有记录生成参数（只有这个版本之后生成的文件才有）"}, 400)
+        missing = []
+        for items in ((meta.get("form") or {}).get("assets") or {}).values():
+            for x in items or []:
+                if not Path(x.get("path", "")).is_file():
+                    missing.append(x.get("name") or Path(x.get("path", "")).name)
+        return self.send_json({"ok": True, "meta": meta, "missing": missing})
+
+    def post_api_jobs_cancel(self):
+        jid = self.read_json().get("id")
+        with QUEUE_LOCK:
+            for j in QUEUE:
+                if j["id"] == jid:
+                    QUEUE.remove(j)
+                    return self.send_json({"ok": True})
+        cur = CURRENT["job"]
+        if cur and cur["id"] == jid:
+            cur["cancel"] = True
+            TELA.stop()
+            return self.send_json({"ok": True})
+        return self.send_json({"ok": False, "error": "任务不存在"}, 404)
+
+    def post_api_history_star(self):
+        body = self.read_json()
+        with HIST_LOCK:
+            for h in HISTORY:
+                if h.get("id") == body.get("id"):
+                    h["star"] = bool(body.get("star"))
+        save_history()
+        return self.send_json({"ok": True})
+
+    def post_api_history_delete(self):
+        body = self.read_json()
+        removed = None
+        with HIST_LOCK:
+            for h in list(HISTORY):
+                if h.get("id") == body.get("id"):
+                    HISTORY.remove(h)
+                    removed = h
+        save_history()
+        if removed and body.get("file") and removed.get("out"):
+            p = safe_file(removed["out"])
+            if p:
+                recycle(p)
+        return self.send_json({"ok": True})
+
+    def post_api_open(self):
+        p = safe_file(self.read_json().get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "文件不存在"}, 404)
+        subprocess.Popen(["explorer", "/select,", str(p)])
+        return self.send_json({"ok": True})
+
+    def post_api_open_dir(self):
+        which = self.read_json().get("dir", "outputs")
+        d = {"outputs": OUTPUTS, "inputs": INPUTS}.get(which, OUTPUTS)
+        subprocess.Popen(["explorer", str(d)])
+        return self.send_json({"ok": True})
+
+    # ---- 软件更新
+    def post_api_update_check(self):
+        UPDATER.check()
+        return self.send_json(UPDATER.snapshot())
+
+    def post_api_update_download(self):
+        UPDATER.download()
+        return self.send_json(UPDATER.snapshot())
+
+    def post_api_update_pause(self):
+        UPDATER.pause()
+        return self.send_json(UPDATER.snapshot())
+
+    def post_api_update_ack(self):
+        UPDATER.ack()
+        return self.send_json({"ok": True})
+
+    def post_api_update_local(self):
+        data = self.read_body()
+        if not data or len(data) > 6 * 2**30:
+            return self.send_json({"ok": False, "error": "更新包是空的，或者太大"}, 400)
+        try:
+            UPDATER.local(data)
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        return self.send_json(UPDATER.snapshot())
+
+    def post_api_update_install(self):
+        if CURRENT["job"] or QUEUE:
+            return self.send_json({"ok": False, "error": "还有任务在生成或排队，等它们跑完再更新"}, 409)
+        try:
+            launcher = UPDATER.install(os.getpid())
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+
+        def bye():
+            # 先把 tela 停掉、显存让出来。有启动器时由安装器去关启动器（后台跟着停）；没有启动器就自己退出
+            try:
+                TELA.stop()
+            finally:
+                if not launcher:
+                    os._exit(0)
+        threading.Timer(0.6, bye).start()
+        return self.send_json(UPDATER.snapshot())
+
+    def post_api_settings(self):
+        body = self.read_json()
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf"):
+            if k in body:
+                SETTINGS[k] = body[k]
+        save_json(SETTINGS_FILE, SETTINGS)
+        return self.send_json({"ok": True, "settings": SETTINGS,
+                               "note": "下次启动 tela 时生效" if TELA.alive() else ""})
+
+
+UPDATER = updater.Updater()
+
+
+def main():
+    port = int(SETTINGS["webui_port"])
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        print(f"端口 {port} 被占用：H3-tela Studio 可能已经开着，直接打开 http://127.0.0.1:{port}")
+        import webbrowser
+        webbrowser.open(f"http://127.0.0.1:{port}")
+        return
+    print(f"小肥猴 H3-tela Studio v{app_version()}：http://127.0.0.1:{port}    （关掉这个窗口会同时停止 tela）")
+    print(f"模型目录：{models_dir()}" + ("" if (models_dir() / "diffusion_models").is_dir() else "    （里面还没有 diffusion_models，先把模型包解压进去）"))
+    updater.cleanup()
+    # 启动后悄悄查一次有没有新版本，查不到不打扰
+    threading.Timer(4, lambda: UPDATER.check(quiet=True)).start()
+    # 新后台一启动就查一遍旧后台有没有留下 tela，有就清掉，免得占着显存
+    threading.Thread(target=kill_stale_tela, args=(SETTINGS["tela_port"],), daemon=True).start()
+    if "--no-browser" not in sys.argv:
+        import webbrowser
+        threading.Timer(0.8, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        TELA.stop()
+
+
+if __name__ == "__main__":
+    main()

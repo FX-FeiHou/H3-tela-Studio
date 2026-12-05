@@ -1,0 +1,36 @@
+# 签名私钥：绝不进仓库
+tools/private/
+*.pfx
+*.pem
+
+# 用户数据
+webui/data/
+webui/inputs/
+webui/outputs/
+webui/cache/
+webui/_backup/
+webui/mockup/
+.updates/
+
+# 大文件和别人的二进制（发布包里才带）
+bin/
+python/
+ffmpeg/
+models/
+desktop/
+assets/
+include/
+lib/
+presets/
+test/
+*.exe
+*.zip
+tela*.dll
+
+# 构建产物、备份
+_release/
+_backup/
+_download/
+__pycache__/
+*.pyc
+*.log

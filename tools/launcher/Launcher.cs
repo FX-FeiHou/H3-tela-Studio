@@ -1,0 +1,329 @@
+// 小肥猴 H3-tela Studio · 启动器
+// 双击：起后台（webui/server.py）→ 在自己的窗口里打开工作台；关窗口 = 后台和 tela 一起停。
+// 带 --install <job.json>：当更新安装器用（由后台把本 exe 复制一份到 .updates/workers 再启动）。
+using System;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Linq;
+using System.Drawing;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+static class Entry {
+    public static string Root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+    public static string Lib { get { return Path.Combine(Root, "desktop", "lib"); } }
+    public static EventWaitHandle Activate;
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern bool SetDllDirectory(string path);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [STAThread] static void Main(string[] args) {
+        Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
+        if (args.Length == 2 && args[0] == "--install") { Installer.Run(args[1]); return; }
+        AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs a) {
+            string p = Path.Combine(Lib, new AssemblyName(a.Name).Name + ".dll");
+            // UnsafeLoadFrom：从网上下载再解压的 DLL 带「来自 Internet」标记，LoadFrom 会拒绝加载
+            return File.Exists(p) ? Assembly.UnsafeLoadFrom(p) : null;
+        };
+        SetDllDirectory(Lib);
+        string hash = UpdateCore.MutexName(Root).Substring("Local\\FeiHouTela-".Length);
+        bool first;
+        using (var mutex = new Mutex(true, "Local\\FeiHouTela-" + hash, out first)) {
+            Activate = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\FeiHouTela-Activate-" + hash);
+            if (!first) { Activate.Set(); return; }       // 已经开着：把那个窗口叫到前面
+            try {
+                try { UpdateCore.Recover(Root); } catch (Exception ex) { MessageBox.Show("上次更新没装完，恢复时出错：\n" + ex.Message, UpdateCore.AppTitle); }
+                Run();
+            } catch (Exception ex) { MessageBox.Show("启动器无法启动：\n" + ex.Message, UpdateCore.AppTitle); }
+            finally { Activate.Dispose(); mutex.ReleaseMutex(); }
+        }
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)] static void Run() { Application.Run(new Shell()); }
+}
+
+// ---------------------------------------------------------------- 更新安装器（--install）
+static class Installer {
+    static void EndProcess(int pid, bool polite, int waitMs) {
+        if (pid <= 0) return;
+        try {
+            using (var p = Process.GetProcessById(pid)) {
+                if (polite) { try { p.CloseMainWindow(); } catch { } }
+                if (p.WaitForExit(waitMs)) return;
+                // 连同它起的 tela 一起结束
+                var k = Process.Start(new ProcessStartInfo("taskkill", "/PID " + pid + " /T /F") { CreateNoWindow = true, UseShellExecute = false });
+                if (k != null) k.WaitForExit(15000);
+                p.WaitForExit(15000);
+            }
+        } catch (ArgumentException) { }      // 已经退出了
+    }
+    public static void Run(string jobFile) {
+        UpdateJob job = null; string error = null; string version = null;
+        var form = new Form { Text = UpdateCore.AppTitle + " · 软件更新", Width = 440, Height = 150, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, StartPosition = FormStartPosition.CenterScreen, ControlBox = false, BackColor = Color.FromArgb(18, 30, 32), ForeColor = Color.White, TopMost = true };
+        try { form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        var label = new Label { Text = "正在安装更新，请稍等…", AutoSize = false, Left = 24, Top = 26, Width = 380, Height = 28, Font = new Font("Microsoft YaHei UI", 10.5f) };
+        var bar = new ProgressBar { Left = 24, Top = 62, Width = 380, Height = 10, Style = ProgressBarStyle.Marquee, MarqueeAnimationSpeed = 28 };
+        form.Controls.Add(label); form.Controls.Add(bar);
+        form.Shown += delegate {
+            Task.Run(delegate {
+                try {
+                    job = UpdateCore.Json().Deserialize<UpdateJob>(File.ReadAllText(jobFile));
+                    string root = Path.GetFullPath(job.root);
+                    if (!File.Exists(Path.Combine(root, "webui", "server.py"))) throw new Exception("找不到完整的程序目录。");
+                    int self = Process.GetCurrentProcess().Id;
+                    if (job.launcherPid == self || job.serverPid == self) throw new Exception("更新进程参数不正确。");
+                    EndProcess(job.launcherPid, true, 20000);
+                    EndProcess(job.serverPid, false, 12000);
+                    bool first; using (var mutex = new Mutex(true, UpdateCore.MutexName(root), out first)) {
+                        if (!first) throw new Exception("程序仍在运行，请完全退出后重试。");
+                        try {
+                            if (UpdateCore.Installed(root) != job.expectedVersion) throw new Exception("安装期间程序版本发生变化，请重新检查更新。");
+                            var plan = UpdateCore.Install(root, job.package, delegate(int done, int all) {
+                                try { form.BeginInvoke((Action)delegate { bar.Style = ProgressBarStyle.Continuous; bar.Maximum = all; bar.Value = Math.Min(done, all); label.Text = "正在安装更新… " + done + " / " + all; }); } catch { }
+                            });
+                            version = plan.version;
+                            try { File.Delete(Path.Combine(root, ".updates", "pending.json")); File.Delete(job.package); } catch { }
+                        } finally { mutex.ReleaseMutex(); }
+                    }
+                } catch (Exception ex) { error = ex.Message; }
+                try { form.BeginInvoke((Action)delegate { form.Close(); }); } catch { }
+            });
+        };
+        Application.Run(form);
+        if (job == null) { MessageBox.Show("更新未完成：\n" + (error ?? "参数不正确") , UpdateCore.AppTitle + " · 软件更新", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+        try {
+            UpdateCore.AtomicText(Path.Combine(job.root, ".updates", "result.json"), UpdateCore.Json().Serialize(error == null
+                ? (object)new { success = true, message = "更新安装完成。", version = version }
+                : new { success = false, message = error }));
+        } catch { }
+        try { File.Delete(jobFile); } catch { }
+        if (error != null) MessageBox.Show("更新未完成：\n" + error + "\n\n程序文件已恢复成更新前的样子。", UpdateCore.AppTitle + " · 软件更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        if (job.restart) {
+            try { Process.Start(new ProcessStartInfo(Path.Combine(job.root, UpdateCore.ExeName)) { UseShellExecute = true, WorkingDirectory = job.root }); } catch { }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 后台进程（python webui/server.py）
+sealed class Service : IDisposable {
+    public Process Child;
+    public int Port = 8770;
+    public bool Attached;          // 后台本来就开着（比如用 启动.bat 开的）：只连上去，关窗口不停它
+    public string LogFile;
+    public string Url { get { return "http://127.0.0.1:" + Port + "/"; } }
+    public bool Running { get { try { return Child != null && !Child.HasExited; } catch { return false; } } }
+    IntPtr job;
+    StreamWriter log;
+    readonly object gate = new object();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+    [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int cls, IntPtr info, uint length);
+    [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [StructLayout(LayoutKind.Sequential)] struct Basic { public long a, b; public uint flags; public UIntPtr c, d; public uint e; public UIntPtr f; public uint g, h; }
+    [StructLayout(LayoutKind.Sequential)] struct Counters { public ulong a, b, c, d, e, f; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended { public Basic basic; public Counters io; public UIntPtr a, b, c, d; }
+
+    public Service(string root) {
+        LogFile = Path.Combine(root, "webui", "data", "launcher.log");
+        try {
+            var s = UpdateCore.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(root, "webui", "data", "settings.json")));
+            if (s.ContainsKey("webui_port")) Port = Convert.ToInt32(s["webui_port"]);
+        } catch { }
+    }
+    public bool Healthy(int timeoutMs = 1500) {
+        try {
+            var req = (HttpWebRequest)WebRequest.Create(Url + "api/settings"); req.Timeout = timeoutMs; req.ReadWriteTimeout = timeoutMs; req.Proxy = null;
+            using (var res = (HttpWebResponse)req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream())) return res.StatusCode == HttpStatusCode.OK && r.ReadToEnd().Contains("webui_port");
+        } catch { return false; }
+    }
+    void Write(string line) { lock (gate) { try { if (log != null) { log.WriteLine(line); log.Flush(); } } catch { } } }
+    public void Start(string root) {
+        if (Healthy()) { Attached = true; return; }
+        string py = Path.Combine(root, "python", "python.exe"); if (!File.Exists(py)) py = "python";
+        Directory.CreateDirectory(Path.GetDirectoryName(LogFile));
+        try { if (File.Exists(LogFile) && new FileInfo(LogFile).Length > 2 * 1024 * 1024) File.Delete(LogFile); } catch { }
+        try { log = new StreamWriter(new FileStream(LogFile, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), new UTF8Encoding(false)); } catch { }
+        Write("---- " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " 启动后台：" + py);
+        var info = new ProcessStartInfo(py, "-X utf8 -B \"" + Path.Combine(root, "webui", "server.py") + "\" --no-browser") {
+            WorkingDirectory = Path.Combine(root, "webui"), UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+        info.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+        info.EnvironmentVariables["PYTHONUNBUFFERED"] = "1";
+        info.EnvironmentVariables["TELA_STUDIO_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
+        try { Child = Process.Start(info); }
+        catch (Exception ex) { throw new Exception("后台起不来：找不到 Python。\n完整包里应该有 python 文件夹；自己搭的环境请先装 Python 3.10 以上。\n\n" + ex.Message); }
+        Child.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) Write(e.Data); };
+        Child.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (e.Data != null) Write(e.Data); };
+        Child.BeginOutputReadLine(); Child.BeginErrorReadLine();
+        // 作业对象：启动器不管怎么没的（包括被任务管理器结束），后台和 tela 都跟着停，不留着占显存。
+        // 允许脱离（0x800）：更新安装器要活过启动器。
+        try {
+            job = CreateJobObject(IntPtr.Zero, null);
+            var ext = new Extended(); ext.basic.flags = 0x2000 | 0x800;
+            int size = Marshal.SizeOf(typeof(Extended)); IntPtr mem = Marshal.AllocHGlobal(size);
+            try { Marshal.StructureToPtr(ext, mem, false); SetInformationJobObject(job, 9, mem, (uint)size); } finally { Marshal.FreeHGlobal(mem); }
+            AssignProcessToJobObject(job, Child.Handle);
+        } catch { }
+    }
+    public string Tail(int lines = 12) {
+        try { using (var f = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) using (var r = new StreamReader(f, Encoding.UTF8)) return String.Join("\n", r.ReadToEnd().Split('\n').Reverse().Take(lines).Reverse()).Trim(); } catch { return ""; }
+    }
+    // 还有没有任务在跑或排队
+    public bool Busy() {
+        try {
+            var req = (HttpWebRequest)WebRequest.Create(Url + "api/busy"); req.Timeout = 1200; req.Proxy = null;
+            using (var res = (HttpWebResponse)req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream())) return r.ReadToEnd().Replace(" ", "").Contains("\"busy\":true");
+        } catch { return false; }
+    }
+    public void Dispose() {
+        if (Attached) return;
+        try { if (Running) { Child.Kill(); Child.WaitForExit(3000); } } catch { }
+        try { if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; } } catch { }
+        lock (gate) { try { if (log != null) log.Dispose(); } catch { } log = null; }
+    }
+}
+
+// ---------------------------------------------------------------- 主窗口
+sealed class Shell : Form {
+    readonly Service service;
+    readonly Label status;
+    readonly PictureBox logo;
+    WebView2 view;
+    bool full; FormBorderStyle oldBorder; FormWindowState oldState; Rectangle oldBounds;
+    bool quitting;
+    readonly string boundsFile;
+    static readonly Color Dark = Color.FromArgb(13, 22, 24);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    public Shell() {
+        Text = UpdateCore.AppTitle; BackColor = Dark; ForeColor = Color.White; MinimumSize = new Size(1100, 700);
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        boundsFile = Path.Combine(Entry.Root, "webui", "data", "window.json");
+        LoadBounds();
+        logo = new PictureBox { SizeMode = PictureBoxSizeMode.Zoom, Width = 132, Height = 132, BackColor = Dark };
+        try { using (var ico = new Icon(Icon, 256, 256)) logo.Image = ico.ToBitmap(); } catch { }
+        status = new Label { Text = "正在启动工作台…", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Height = 80, Font = new Font("Microsoft YaHei UI", 11f), ForeColor = Color.FromArgb(190, 225, 225), BackColor = Dark };
+        Controls.Add(logo); Controls.Add(status);
+        Layout += delegate { Place(); };
+        service = new Service(Entry.Root);
+        Shown += async delegate { await Boot(); };
+        FormClosing += OnClosing;
+        // 第二次双击 exe：把这个窗口叫到前面
+        var t = new Thread(delegate() { try { while (Entry.Activate.WaitOne()) { try { BeginInvoke((Action)delegate { if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal; Activate(); }); } catch { } } } catch { } }) { IsBackground = true };
+        t.Start();
+    }
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        try { int on = 1; if (DwmSetWindowAttribute(Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref on, 4); } catch { }   // 深色标题栏
+    }
+    void Place() {
+        logo.Left = (ClientSize.Width - logo.Width) / 2; logo.Top = ClientSize.Height / 2 - logo.Height - 6;
+        status.Left = 40; status.Width = Math.Max(100, ClientSize.Width - 80); status.Top = ClientSize.Height / 2 + 10;
+    }
+    void LoadBounds() {
+        var area = Screen.PrimaryScreen.WorkingArea;
+        int w = Math.Min(1680, area.Width - 60), h = Math.Min(1020, area.Height - 60);
+        StartPosition = FormStartPosition.Manual; Bounds = new Rectangle(area.Left + (area.Width - w) / 2, area.Top + (area.Height - h) / 2, w, h);
+        try {
+            var d = UpdateCore.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(boundsFile));
+            var r = new Rectangle(Convert.ToInt32(d["x"]), Convert.ToInt32(d["y"]), Convert.ToInt32(d["w"]), Convert.ToInt32(d["h"]));
+            if (r.Width >= 900 && r.Height >= 600 && Screen.AllScreens.Any(s => s.WorkingArea.IntersectsWith(r))) Bounds = r;
+            if (Convert.ToBoolean(d["max"])) WindowState = FormWindowState.Maximized;
+        } catch { }
+    }
+    void SaveBounds() {
+        try {
+            if (full) return;
+            var r = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds_();
+            UpdateCore.AtomicText(boundsFile, UpdateCore.Json().Serialize(new { x = r.X, y = r.Y, w = r.Width, h = r.Height, max = WindowState == FormWindowState.Maximized }));
+        } catch { }
+    }
+    Rectangle RestoreBounds_() { return base.RestoreBounds; }
+
+    async Task Boot() {
+        try {
+            await Task.Run(delegate { service.Start(Entry.Root); });
+            if (!service.Attached) {
+                var clock = Stopwatch.StartNew(); bool ok = false;
+                while (clock.ElapsedMilliseconds < 60000) {
+                    if (!service.Running) break;
+                    if (await Task.Run(delegate { return service.Healthy(1000); })) { ok = true; break; }
+                    await Task.Delay(250);
+                }
+                if (!ok) throw new Exception((service.Running ? "后台 60 秒内没有响应。" : "后台刚启动就退出了。") + "\n\n" + service.Tail() + "\n\n完整日志：" + service.LogFile);
+            }
+            await OpenView();
+        } catch (Exception ex) {
+            status.ForeColor = Color.FromArgb(255, 190, 170); status.Height = 300; status.TextAlign = ContentAlignment.TopCenter;
+            status.Text = "没能启动：\n" + ex.Message; Place();
+        }
+    }
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    async Task OpenView() {
+        string data = Path.Combine(Entry.Root, "webui", "data", "webview2");
+        CoreWebView2Environment env;
+        try {
+            CoreWebView2Environment.SetLoaderDllFolderPath(Entry.Lib);
+            // 允许带声音自动播放：鼠标移到成片上就出声，不用先点一下页面
+            env = await CoreWebView2Environment.CreateAsync(null, data, new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required --disable-features=msSmartScreenProtection"));
+        } catch (Exception ex) {
+            // 没装 WebView2 运行库（Win10 老系统可能没有）：退回用默认浏览器打开
+            Process.Start(new ProcessStartInfo(service.Url) { UseShellExecute = true });
+            status.Text = "这台电脑没有 WebView2 运行库，已改用浏览器打开工作台。\n关闭这个窗口会同时停止后台。\n\n（装上 Microsoft Edge WebView2 Runtime 后，工作台会直接显示在这个窗口里）\n" + ex.Message;
+            status.Height = 200; Place(); return;
+        }
+        view = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Dark, Visible = false };
+        Controls.Add(view);
+        await view.EnsureCoreWebView2Async(env);
+        var core = view.CoreWebView2;
+        core.Settings.IsStatusBarEnabled = false;
+        core.Settings.AreDefaultContextMenusEnabled = true;
+        core.Settings.IsPasswordAutosaveEnabled = false; core.Settings.IsGeneralAutofillEnabled = false;
+        core.DocumentTitleChanged += delegate { try { string t = core.DocumentTitle; Text = String.IsNullOrWhiteSpace(t) ? UpdateCore.AppTitle : t; } catch { } };
+        // 页面里点「打开链接」之类：交给系统默认浏览器，不在这里另开小窗
+        core.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs e) {
+            e.Handled = true;
+            try { Uri u; if (Uri.TryCreate(e.Uri, UriKind.Absolute, out u) && (u.Scheme == "http" || u.Scheme == "https")) Process.Start(new ProcessStartInfo(e.Uri) { UseShellExecute = true }); } catch { }
+        };
+        core.PermissionRequested += delegate(object s, CoreWebView2PermissionRequestedEventArgs e) {
+            if (e.PermissionKind == CoreWebView2PermissionKind.Notifications || e.PermissionKind == CoreWebView2PermissionKind.ClipboardRead) e.State = CoreWebView2PermissionState.Allow;
+        };
+        core.ContainsFullScreenElementChanged += delegate { SetFull(core.ContainsFullScreenElement); };
+        core.ProcessFailed += delegate { try { BeginInvoke((Action)delegate { try { core.Reload(); } catch { } }); } catch { } };
+        bool shown = false;
+        core.NavigationCompleted += delegate { if (shown) return; shown = true; view.Visible = true; view.BringToFront(); logo.Visible = false; status.Visible = false; view.Focus(); };
+        core.Navigate(service.Url);
+        // 后台自己没了（崩了、被结束）：说清楚，别留一个白窗口
+        if (!service.Attached) {
+            var watch = new System.Windows.Forms.Timer { Interval = 1500 };
+            watch.Tick += delegate {
+                if (quitting || service.Running) return; watch.Stop();
+                if (File.Exists(Path.Combine(Entry.Root, ".updates", "job.json"))) { quitting = true; Close(); return; }   // 正在装更新
+                MessageBox.Show(this, "后台已经停止运行。\n\n" + service.Tail() + "\n\n完整日志：" + service.LogFile, UpdateCore.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                quitting = true; Close();
+            };
+            watch.Start();
+        }
+    }
+    void SetFull(bool on) {
+        if (on == full) return;
+        if (on) { oldBorder = FormBorderStyle; oldState = WindowState; oldBounds = Bounds; full = true; WindowState = FormWindowState.Normal; FormBorderStyle = FormBorderStyle.None; Bounds = Screen.FromControl(this).Bounds; }
+        else { FormBorderStyle = oldBorder; Bounds = oldBounds; WindowState = oldState; full = false; }
+    }
+    void OnClosing(object sender, FormClosingEventArgs e) {
+        if (!quitting && !service.Attached && e.CloseReason == CloseReason.UserClosing
+            && !File.Exists(Path.Combine(Entry.Root, ".updates", "job.json")) && service.Running && service.Busy()) {
+            if (MessageBox.Show(this, "还有任务在生成或排队。\n现在关掉会中断它们，确定要退出吗？", UpdateCore.AppTitle, MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) { e.Cancel = true; return; }
+        }
+        quitting = true; SaveBounds();
+        try { if (view != null) view.Dispose(); } catch { }
+        service.Dispose();
+    }
+}
