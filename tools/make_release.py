@@ -63,6 +63,11 @@ Windows 10/11 64 位，NVIDIA 显卡。窗口用的是系统自带的 WebView2�
 """
 
 
+def short(v):
+    """对外的版本号只写两段：1.1.0 → 1.1（第三段不是 0 时照原样）。"""
+    return v[:-2] if v.count(".") == 2 and v.endswith(".0") else v
+
+
 def copy_tree(src: Path, dst: Path, skip=()):
     for p in src.rglob("*"):
         rel = p.relative_to(src)
@@ -85,7 +90,8 @@ def main():
     a.add_argument("--no-engine", action="store_true")
     o = a.parse_args()
     version = json.loads((ROOT / "webui" / "version.json").read_text(encoding="utf-8-sig"))["version"]
-    dest = o.output.resolve() / version / NAME
+    sv = short(version)
+    dest = o.output.resolve() / sv / NAME
     if dest.exists() and not o.refresh:
         raise SystemExit(f"已经有这个版本的发布目录了，不覆盖：{dest}\n还没发出去想重做就加 --refresh；已经发出去的请先升 webui/version.json 的版本号。")
     dest.mkdir(parents=True, exist_ok=True)
@@ -129,7 +135,7 @@ def main():
     if not o.ffmpeg:
         print("提示：没带 ffmpeg。用户电脑没装 ffmpeg 的话，截取视频、截帧、裁尾巴会失败。")
     if o.zip:
-        z = o.output.resolve() / version / f"H3-tela-Studio-Win-{version}-full.zip"
+        z = o.output.resolve() / sv / f"H3-tela-Studio-Win-{sv}-full.zip"
         with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=5, allowZip64=True) as zf:
             for p in files:
                 zf.write(p, f"{NAME}/{p.relative_to(dest).as_posix()}")

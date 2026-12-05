@@ -64,6 +64,11 @@ def sign(data):
         return dst.read_bytes()
 
 
+def short(v):
+    """对外的版本号只写两段：1.1.0 → 1.1（第三段不是 0 时照原样）。"""
+    return v[:-2] if v.count(".") == 2 and v.endswith(".0") else v
+
+
 def version_of(d):
     return str(json.loads((d / "webui" / "version.json").read_text(encoding="utf-8-sig"))["version"])
 
@@ -129,7 +134,7 @@ def main():
     if not o.allow_http and any(not u.startswith("https://") for u in o.url + o.patch_url):
         raise SystemExit("下载地址必须是 HTTPS。")
     o.output.mkdir(parents=True, exist_ok=True)
-    files, size, sha = pack(base, target, o.output / f"H3-tela-Studio-{version}-update.zip")
+    files, size, sha = pack(base, target, o.output / f"H3-tela-Studio-{short(version)}-update.zip")
     (o.output / "files.json").write_text(json.dumps({"version": version, "minimumVersion": minimum, "size": size, "sha256": sha, "files": files}, ensure_ascii=False, indent=2), encoding="utf-8")
     report = {"version": version, "minimumVersion": minimum, "files": len(files), "bytes": size}
     release = {"product": PRODUCT, "version": version, "minimumVersion": minimum, "date": str(date.today()), "notes": o.notes,
@@ -137,7 +142,7 @@ def main():
     if o.patch_base:
         pb = o.patch_base.resolve()
         pfrom = version_of(pb)
-        pf, psize, psha = pack(pb, target, o.output / f"H3-tela-Studio-{pfrom}-to-{version}-patch.zip")
+        pf, psize, psha = pack(pb, target, o.output / f"H3-tela-Studio-{short(pfrom)}-to-{short(version)}-patch.zip")
         report["patch"] = {"from": pfrom, "files": len(pf), "bytes": psize}
         if o.patch_url and psize < size:
             release["patches"] = [{"from": pfrom, "size": psize, "sha256": psha, "mirrors": mirrors(o.patch_url)}]

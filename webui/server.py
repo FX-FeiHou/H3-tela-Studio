@@ -858,7 +858,9 @@ def expand_prompt(tab, req, looks=None):
     looks = [x if isinstance(x, dict) else None for x in (looks or [])]
     look = next((x for x in looks if look_zh(x)), None)
     # 场景图：环境页里打开了「背景用这张图」的那张（第一张固定是人物图）。环境文字优先用场景图上填的
-    scene_pic = next((i + 1 for i, x in enumerate(looks) if i and x and x.get("scene")), None)
+    # 没动过开关、只填了环境没填人物的图，也当场景图（不然它会被当成人物的另一个角度）
+    is_scene = lambda x: x.get("scene") is True or (x.get("scene") is None and bool(env_zh(x)) and not look_zh(x))
+    scene_pic = next((i + 1 for i, x in enumerate(looks) if i and x and is_scene(x)), None)
     env = env_zh(looks[scene_pic - 1]) if scene_pic else ""
     env = env or next((env_zh(x) for x in looks if env_zh(x)), "")
     full = _expand_prompt(tab, req, look_zh(look), scene_pic, env)
@@ -1584,7 +1586,8 @@ def main():
         import webbrowser
         webbrowser.open(f"http://127.0.0.1:{port}")
         return
-    print(f"小肥猴 H3-tela Studio v{app_version()}：http://127.0.0.1:{port}    （关掉这个窗口会同时停止 tela）")
+    shown = re.sub(r"^(\d+\.\d+)\.0$", r"\1", app_version())                 # 对外只写两段：1.1.0 → 1.1
+    print(f"小肥猴 H3-tela Studio v{shown}：http://127.0.0.1:{port}    （关掉这个窗口会同时停止 tela）")
     print(f"模型目录：{models_dir()}" + ("" if (models_dir() / "diffusion_models").is_dir() else "    （里面还没有 diffusion_models，先把模型包解压进去）"))
     updater.cleanup()
     # 启动后悄悄查一次有没有新版本，查不到不打扰

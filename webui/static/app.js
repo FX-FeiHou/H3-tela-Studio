@@ -697,7 +697,9 @@ function lookCard(anchor, i) {
     if (focus) ($$('input', el).find(x => !x.value) || $('input', el)).focus();
   };
   draw();
-  el.addEventListener('input', e => { const k = e.target.dataset.k; if (k) { lk[k] = e.target.value; save(); paint(); } });
+  // 第二张起：只填了环境、没填人物的图，自动当场景图（用户自己关掉过开关就不再自动开）
+  const autoScene = k => { if (i && lk.scene === undefined && lk[k] && ENV_F.some(([x]) => x === k) && !hasPerson(lk)) { lk.scene = true; const t = $('[data-a="scene"]', el); if (t) t.classList.add('on'); } };
+  el.addEventListener('input', e => { const k = e.target.dataset.k; if (k) { lk[k] = e.target.value; autoScene(k); save(); paint(); } });
   el.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset.k) { e.preventDefault(); const ins = $$('input', el), n = ins.indexOf(e.target); n < ins.length - 1 ? ins[n + 1].focus() : lookClose(); } });
   el.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b || b.disabled) return;
@@ -706,7 +708,7 @@ function lookCard(anchor, i) {
       const k = b.dataset.opt, v = b.dataset.v, inp = $(`input[data-k="${k}"]`, el);
       if (LOOK_MULTI[k]) { const ps = lookParts(lk[k]); ps.includes(v) ? ps.splice(ps.indexOf(v), 1) : ps.push(v); lk[k] = ps.join('、'); }
       else lk[k] = (lk[k] || '').trim() === v ? '' : v;
-      inp.value = lk[k]; save(); paint(); return inp.focus();
+      inp.value = lk[k]; autoScene(k); save(); paint(); return inp.focus();
     }
     if (b.dataset.a === 'scene') { lk.scene = !lk.scene; b.classList.toggle('on', !!lk.scene); save(); return paint(); }
     if (b.dataset.a === 'clear') { F().forEach(([k]) => { delete lk[k]; }); if (lk.page === 'env') delete lk.scene; save(); return draw(); }
@@ -1688,7 +1690,7 @@ function renderUpd() {
     : `<button class="gbtn" data-upd="check">${ic('redo', 's')}检查更新</button>`;
   const news = u.version && ['available', 'paused', 'downloading', 'ready', 'installing'].includes(st);
   box.className = 'upd ' + st;
-  box.innerHTML = `<div class="upd-head"><div class="upd-t"><b>软件更新</b><span>当前 v${esc(u.current)}${news ? `<i>→</i><em>v${esc(u.version)}</em>` : ''}</span></div><span class="grow"></span>${btn}</div>
+  box.innerHTML = `<div class="upd-head"><div class="upd-t"><b>软件更新</b><span>当前 v${esc(vs(u.current))}${news ? `<i>→</i><em>v${esc(vs(u.version))}</em>` : ''}</span></div><span class="grow"></span>${btn}</div>
     <div class="upd-msg">${esc(u.message || '')}${st === 'downloading' ? ` · ${mbOf(u.received)} / ${mbOf(u.total)}` : ''}${u.patch && news ? ' · 小补丁包' : ''}</div>
     ${st === 'downloading' || st === 'paused' ? `<div class="upd-bar"><i style="width:${pct}%"></i></div>` : ''}
     ${news && u.notes ? `<div class="upd-notes">${u.date ? `<b>${esc(u.date)}</b>` : ''}${esc(u.notes)}</div>` : ''}
@@ -1704,7 +1706,7 @@ function updWatch() {
   }, 600);
 }
 async function updInstall() {
-  if (!await askBox(`更新到 v${UPD.version}`, { sub: '程序会关闭，装好后自动重新打开，大约十几秒。没保存的提示词请先留意一下。', ok: '更新并重启' })) return;
+  if (!await askBox(`更新到 v${vs(UPD.version)}`, { sub: '程序会关闭，装好后自动重新打开，大约十几秒。没保存的提示词请先留意一下。', ok: '更新并重启' })) return;
   const from = UPD.current, r = await api('/api/update/install', {});
   if (r.ok === false) return toast(r.error || '没能开始安装', 'err', 4200);
   const ov = document.createElement('div'); ov.className = 'upd-over'; ov.innerHTML = `<div><i></i><b>正在安装更新</b><span>装好后会自动重新打开，请不要关电脑</span></div>`; document.body.append(ov);
@@ -1733,7 +1735,7 @@ function bindUpdate() {
 async function updBoot() {
   const u = await updFetch(); if (!u) return;
   if (u.result) {
-    toast(u.result.success ? `已更新到 v${u.result.version || u.current}` : '更新没装上：' + (u.result.message || ''), u.result.success ? 'ok' : 'err', 5200);
+    toast(u.result.success ? `已更新到 v${vs(u.result.version || u.current)}` : '更新没装上：' + (u.result.message || ''), u.result.success ? 'ok' : 'err', 5200);
     api('/api/update/ack', {});
   }
   setTimeout(updFetch, 7000); setTimeout(updFetch, 25000);   // 后台启动后会自己查一次，过一会儿看结果
@@ -1741,6 +1743,8 @@ async function updBoot() {
 }
 
 // 模型目录下面的提示：没有主模型文件夹，或者缺 tela 必需的文本编码器 / VAE
+// 版本号对外只写两段：1.1.0 显示成 1.1（文件里仍是三段，老版本的安装器只认三段）
+const vs = v => String(v || '').replace(/^(\d+\.\d+)\.0$/, '$1');
 const modelsNote = r => r.models_note || (r.models_ok === false ? '这个目录里还没有 diffusion_models 文件夹，模型列表会是空的' : '');
 async function openSettings() {
   const r = await api('/api/settings'); const s = r.settings || {};
