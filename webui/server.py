@@ -3,6 +3,7 @@
 
 启停 tela serve、素材上传与素材库、视频截取与截帧、任务队列、进度、历史、设置、GPU 状态。
 """
+import hashlib
 import json
 import mimetypes
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -163,6 +165,83 @@ def tela_fail_hint(tail):
         f = Path(m.group(2).strip())
         return f"模型目录里缺少{what}：把 {f.name} 放到 {f.parent}。这个文件在模型包里；自己下载的话，文件名必须完全一样。"
     return ""
+
+
+# ---- tela 读不了带中文（非英文字符）的路径：它按系统的本地编码开文件，而工作台发给它的是 UTF-8。
+#      程序文件夹、素材、成片、模型目录的路径里只要有中文，就在一个纯英文的位置建一个目录链接（junction，
+#      不占空间、不用管理员权限），发给 tela 的路径一律换成链接那边的。原文件夹不动。
+_ALIAS = {}
+_ALIAS_LOCK = threading.Lock()
+
+
+def _is_ascii(s):
+    return all(ord(c) < 128 for c in s)
+
+
+def _junction(target: Path):
+    """给 target（文件夹）找一个纯英文路径的链接，建不出来返回 None。"""
+    key = hashlib.sha1(str(target).lower().encode("utf-8")).hexdigest()[:10]
+    stores = [Path(os.environ.get("ProgramData") or r"C:\ProgramData") / "H3telaStudio" / "paths",
+              Path(target.anchor) / ".h3tela-paths", Path(tempfile.gettempdir()) / "h3tela-paths"]
+    for store in stores:
+        if not _is_ascii(str(store)):
+            continue
+        link = store / key
+        try:
+            store.mkdir(parents=True, exist_ok=True)
+            if link.exists():
+                if os.path.samefile(link, target):
+                    return link
+                os.rmdir(link)                       # 指到别处的旧链接。rmdir 只删链接本身，不碰里面的东西
+            elif os.path.lexists(link):
+                os.rmdir(link)                       # 目标已经不在了的旧链接
+            try:
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+            except Exception:
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, creationflags=0x08000000)
+            if link.exists() and os.path.samefile(link, target):
+                return link
+        except OSError:
+            continue
+    return None
+
+
+def ascii_path(path):
+    """把路径换成 tela 读得了的纯英文路径（内容是同一个）。本来就是纯英文、或者换不了时原样返回。"""
+    s = str(path)
+    if os.name != "nt" or _is_ascii(s):
+        return s
+    P = Path(s)
+    parts = P.parts
+    dirs = parts if P.is_dir() else parts[:-1]       # 文件名本身带中文的换不了，只换它所在的文件夹
+    bad = [i for i, x in enumerate(dirs) if not _is_ascii(x)]
+    if not bad:
+        return s
+    head, rest = Path(*parts[:bad[-1] + 1]), parts[bad[-1] + 1:]
+    with _ALIAS_LOCK:
+        k = str(head).lower()
+        if k not in _ALIAS:
+            _ALIAS[k] = _junction(head)
+            if _ALIAS[k]:
+                log(f"路径里有中文，tela 读不了，已建立英文路径链接：{_ALIAS[k]} → {head}")
+            else:
+                log(f"路径里有中文，tela 读不了，而且英文路径链接没建成：{head}。请把程序（或模型）放到纯英文路径下")
+        link = _ALIAS[k]
+    return str(Path(link, *rest)) if link else s
+
+
+def tela_paths(o):
+    """发给 tela 的请求里，所有带中文的绝对路径（素材、输出位置，可以带 :0.5mp 这类后缀）都换成纯英文的。不改原对象。"""
+    if isinstance(o, dict):
+        return {k: tela_paths(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [tela_paths(v) for v in o]
+    if isinstance(o, str) and not _is_ascii(o) and "\n" not in o and re.match(r"^[A-Za-z]:[\\/]", o):
+        m = re.search(r":[\dx.]+(mp)?$", o, re.I)
+        base, suffix = (o[:m.start()], o[m.start():]) if m else (o, "")
+        return ascii_path(base) + suffix
+    return o
 
 
 def tela_exe():
@@ -559,10 +638,10 @@ class TelaServe:
                 self.state, self.error = "error", "模型不全，tela 没法启动。" + "；".join(miss)
                 self._push(self.error)
                 return False
-            cmd = [tela_exe(), "serve", "--models", str(models_dir()),
-                   "--checkpoint", checkpoint, "--lora", "none"]
+            cmd = [tela_exe(), "serve", "--models", ascii_path(models_dir()),
+                   "--checkpoint", ascii_path(checkpoint), "--lora", "none"]
             for f, st, mode in map(lora_key, loras):
-                cmd += ["--lora", f"{f}:{st}" + (f":{mode}" if mode else "")]
+                cmd += ["--lora", f"{ascii_path(f) if re.match(r'^[A-Za-z]:', str(f)) else f}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
             cmd += ["--spark", self.spark, "--preview", "off"]
             if SETTINGS.get("vram_budget", "auto") != "auto":
@@ -634,7 +713,7 @@ class TelaServe:
             return {}
 
     def post(self, path, obj, timeout=None):
-        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(tela_paths(obj), ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(TELA_URL + path, data=data, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Content-Length": str(len(data))})
