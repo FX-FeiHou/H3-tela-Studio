@@ -1150,3 +1150,70 @@ html:not(.theme-dark) .lookpop { background:#fff; border-color:rgba(120,95,220,.
 .lookpop .lk-scene span { display:block; margin-top:2px; font-size:11.5px; line-height:1.5; color:var(--muted); }
 .lookpop .lk-scene.off b { color:var(--muted); }
 .lookpop .lk-scene .toggle[disabled] { opacity:.35; cursor:not-allowed; }
+
+/* ================= v45：空白框对齐、清除预览、标签样式、系统占用 ================= */
+/* 没图没视频时，右边「结果」的占位框和左边的上传框一样大、一样高 */
+.ghost.gfill { flex:1; width:100%; height:auto; max-width:none; min-height:0; margin-top:6px; aspect-ratio:auto; }
+.fc .fdel.fpv { left:36px; }
+.fc .fdel.fpv:hover { background:var(--accent); }
+/* 顶部一排页面标签：做成一组胶囊标签，当前页填色 */
+.tabs { gap:4px; align-items:center; padding:4px; margin:0 0 0 16px; border-radius:15px; background:rgba(255,255,255,.055); box-shadow:inset 0 0 0 1px var(--panel-line); }
+html:not(.theme-dark) .tabs { background:rgba(90,70,160,.07); }
+.tab { height:36px; padding:0 15px; border-radius:11px !important; font-size:13.5px; font-weight:700; gap:7px; color:var(--muted); opacity:1; white-space:nowrap; align-items:center; }
+.tab svg.i { display:block; width:16px; height:16px; }
+.tab:hover { opacity:1; color:var(--text); background:rgba(192,164,231,.14) !important; }
+.tab.active, html:not(.theme-dark) .tab.active { font-size:14px; font-weight:800; letter-spacing:0; color:#fff; background:linear-gradient(135deg, #8f6cf0, #c77ad8) !important; box-shadow:0 8px 20px -10px rgba(140,100,240,.9), inset 0 1px rgba(255,255,255,.25) !important; }
+.tab.active svg.i, html:not(.theme-dark) .tab.active svg.i { color:#fff; }
+.tab.active::after { display:none; }
+@media (max-width:1380px) { .tabs { gap:2px; } .tab { padding:0 11px; } .tab.active { font-size:13.5px; } }
+/* 状态条里的 CPU / GPU / 内存 / 显存 */
+.status { max-width:none; }
+.sys { display:flex; align-items:center; gap:14px; }
+.sys .st { display:flex; flex-direction:column; gap:3px; min-width:42px; }
+.sys .st > span { display:flex; align-items:baseline; justify-content:space-between; gap:6px; font-size:10.5px; color:var(--muted); white-space:nowrap; line-height:1; }
+.sys .st b { font:700 11.5px var(--num); color:var(--text); }
+.sys .st > i { display:block; height:3px; border-radius:3px; background:var(--soft); overflow:hidden; }
+.sys .st > i u { display:block; height:100%; border-radius:3px; background:linear-gradient(90deg, #a48df0, #e39acb); transition:width .6s var(--ease); text-decoration:none; }
+.sys .st > i u.hot { background:linear-gradient(90deg, #f0b35a, #f08a7e); }
+@media (max-width:1500px) { .status .txt { max-width:150px; } .sys { gap:10px; } }
+
+/* 分镜 md：提示词框上面的分镜条 */
+.mdstrip { display:flex; flex-direction:column; gap:8px; padding:10px 12px; margin-bottom:8px; border-radius:12px; background:var(--soft); border:1px solid var(--line); }
+.mdstrip .hint { margin-top:0; }
+.mds-h { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); min-width:0; }
+.mds-h b { color:var(--text); font-size:13px; white-space:nowrap; }
+.mds-n { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-2); }
+.mds-t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.mds-m { display:inline-flex; align-items:center; gap:5px; cursor:pointer; white-space:nowrap; }
+.mds-l { display:flex; flex-wrap:wrap; gap:6px; max-height:132px; overflow:auto; }
+.mdc { display:inline-flex; align-items:center; flex-wrap:wrap; gap:6px; padding:5px 10px; border-radius:9px; font-size:12px; color:var(--muted); background:var(--card-2); border:1px solid var(--line); cursor:pointer; }
+.mdc:hover { border-color:var(--line-2); }
+.mdc.on { border-color:var(--accent); background:var(--accent-soft); color:var(--text-2); }
+.mdc.bad { border-style:dashed; color:var(--danger); }
+.mdc b { color:var(--text); font-size:13px; }
+.mdc i { font-style:normal; padding:0 6px; border-radius:99px; background:var(--accent-soft); color:var(--accent); }
+.mdc input { margin:0; }
+
+/* 脸部模糊预览下面的说明 */
+.lightbox .lb-note { position:absolute; left:50%; bottom:22px; transform:translateX(-50%); max-width:min(86vw, 900px); padding:8px 16px; border-radius:99px; font-size:13px; color:#fff; background:rgba(12,10,22,.78); backdrop-filter:blur(8px); }
+
+/* 状态胶囊：五条线五种粉紫色，温度只显示数字，释放按钮收进胶囊 */
+.sys .st.c1 > i u { background:linear-gradient(90deg, #7d8cf5, #9aa6ff); }
+.sys .st.c2 > i u { background:linear-gradient(90deg, #9b7bf2, #b79bff); }
+.sys .st.c3 > i u { background:linear-gradient(90deg, #c06fe6, #d993f2); }
+.sys .st.c4 > i u { background:linear-gradient(90deg, #e36bc4, #f08fd6); }
+.sys .st.c5 > i u { background:linear-gradient(90deg, #f0719f, #ff9bb5); }
+.sys .st.tmp { min-width:30px; }
+.sys .st.tmp > span { justify-content:center; }
+.status .sfree { display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; margin:-4px -6px -4px -2px; padding:0; border:0; border-radius:99px; background:transparent; color:var(--muted); cursor:pointer; transition:background .2s, color .2s; }
+.status .sfree:hover { background:var(--accent-soft); color:var(--accent); }
+.status .sfree svg { width:15px; height:15px; }
+
+/* 分镜 md：正在跑第几块 */
+.run-ch { margin-left:8px; padding:2px 9px; border-radius:99px; font-size:12px; font-weight:600; color:#fff; background:var(--grad); }
+.mds-s { font-style:normal; font-size:11px; font-weight:600; padding:1px 7px; border-radius:99px; color:var(--muted); background:var(--card-2); }
+.mdc.s-run { border-color:#e36bc4; box-shadow:0 0 0 2px rgba(227,107,196,.22); }
+.mdc.s-run .mds-s { color:#fff; background:var(--grad); animation:mdpulse 1.4s ease-in-out infinite; }
+.mdc.s-done .mds-s { color:var(--ok); }
+.mdc.s-fail .mds-s { color:var(--danger); }
+@keyframes mdpulse { 50% { opacity:.55; } }

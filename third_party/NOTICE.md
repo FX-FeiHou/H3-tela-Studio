@@ -11,3 +11,9 @@
 | Inter、JetBrains Mono、Space Grotesk 字体 | `webui/static/fonts/` | SIL Open Font License 1.1 | 各字体官方仓库 |
 
 模型不在包里，模型的许可以各自发布页为准。
+
+## 原片脸部模糊用到的库和模型
+
+- **NumPy** 1.26.4（BSD-3-Clause）：https://numpy.org ，许可见 `python/Lib/site-packages/numpy-1.26.4.dist-info/LICENSE.txt`
+- **ONNX Runtime** 1.19.2（MIT）：https://onnxruntime.ai ，许可见 `python/Lib/site-packages/onnxruntime/LICENSE`
+- **YuNet 人脸检测模型** `assets/face/face_detection_yunet_2023mar.onnx`（MIT，来自 OpenCV Zoo）：https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet

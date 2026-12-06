@@ -635,22 +635,76 @@ def scan_models():
 # ---------------------------------------------------------------- GPU 状态（后台采样）
 
 GPU = {"util": None, "mem_used": None, "mem_total": None, "name": ""}
+SYS = {"cpu": None, "ram_used": None, "ram_total": None}        # CPU 占用 %、内存 MB
+
+
+def _ram():
+    """(已用 MB, 总共 MB)"""
+    import ctypes
+
+    class MS(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [(n, ctypes.c_ulonglong) for n in
+                    ("ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+    m = MS(); m.dwLength = ctypes.sizeof(MS)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return (m.ullTotalPhys - m.ullAvailPhys) >> 20, m.ullTotalPhys >> 20
+
+
+def _cpu_times():
+    import ctypes
+    idle, kern, user = ctypes.c_ulonglong(), ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user))
+    return idle.value, kern.value + user.value                  # 内核时间里已经包含空闲时间
+
+
+def sys_sampler():
+    last = None
+    while True:
+        try:
+            used, total = _ram()
+            SYS.update(ram_used=used, ram_total=total)
+            now = _cpu_times()
+            if last and now[1] > last[1]:
+                SYS["cpu"] = round(max(0.0, min(100.0, 100.0 * (1 - (now[0] - last[0]) / (now[1] - last[1])))), 1)
+            last = now
+        except Exception:
+            pass
+        time.sleep(2)
+
+
+def trim_memory():
+    """让能碰到的进程把闲置的内存交还给系统（和常见的「内存清理」是同一个做法）。只是把闲置页换出，不关任何程序。"""
+    import ctypes
+    k32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
+    k32.OpenProcess.restype = ctypes.c_void_p
+    ids = (ctypes.c_ulong * 4096)(); got = ctypes.c_ulong()
+    if not psapi.EnumProcesses(ctypes.byref(ids), ctypes.sizeof(ids), ctypes.byref(got)):
+        return
+    for pid in ids[:got.value // ctypes.sizeof(ctypes.c_ulong)]:
+        h = k32.OpenProcess(0x0100 | 0x0400, False, pid)        # SET_QUOTA | QUERY_INFORMATION
+        if h:
+            try:
+                psapi.EmptyWorkingSet(ctypes.c_void_p(h))
+            finally:
+                k32.CloseHandle(ctypes.c_void_p(h))
 
 
 def gpu_sampler():
     while True:
         try:
-            r = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total",
+            r = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                      "--format=csv,noheader,nounits"], timeout=10)
-            name, util, used, total = [x.strip() for x in r.stdout.decode().splitlines()[0].split(",")]
+            name, util, used, total, temp = [x.strip() for x in r.stdout.decode().splitlines()[0].split(",")]
             GPU.update(name=name.replace("NVIDIA GeForce ", ""), util=int(util),
-                       mem_used=int(used), mem_total=int(total))
+                       mem_used=int(used), mem_total=int(total), temp=int(temp) if temp.isdigit() else None)
         except Exception:
             pass
         time.sleep(2)
 
 
 threading.Thread(target=gpu_sampler, daemon=True).start()
+if os.name == "nt":
+    threading.Thread(target=sys_sampler, daemon=True).start()
 
 
 # ---------------------------------------------------------------- tela serve 进程
@@ -841,6 +895,107 @@ def trim_video(src, start, end, jid, need=None):
     if not out.exists():
         raise RuntimeError("截取视频失败：" + r.stderr.decode("utf-8", "replace")[-200:])
     return str(out)
+
+
+# ---------------------------------------------------------------- 原片脸部模糊
+
+def blur_ref(video, setting, jid):
+    """把截好的参考片段里的脸模糊掉。返回 (交给 tela 的文件, 统计)。没找到脸就原样返回。"""
+    import face_blur
+    out = CACHE / f"blur_{time.strftime('%Y%m%d_%H%M%S')}_{jid[:6]}.mp4"
+    t0 = time.time()
+    res, st = face_blur.blur_video(video, out, setting, probe(video), log)
+    if not st.get("found"):
+        log("脸部模糊：这一段没有找到脸，参考视频不做模糊")
+    else:
+        gaps = st.get("gaps") or []
+        log(f"脸部模糊：{st['text']}，{st['found']}/{st['frames']} 帧有脸，用时 {time.time() - t0:.0f} 秒"
+            + ("，没找到脸的时间段：" + "、".join(f"{a:.1f}–{b:.1f}s" for a, b in gaps[:6]) + ("…" if len(gaps) > 6 else "") if gaps else ""))
+    return res, st
+
+
+# ---------------------------------------------------------------- 分镜 md：原片直出、合并
+
+CHAINS = {}          # 一次分镜 md 的各块成片：{chain_id: {块序号: 成片路径}}
+
+
+def merge_videos(files, out):
+    """把几段成片按顺序接成一个视频：尺寸统一成第一段的，24 帧/秒。每段都有声音才带声音。"""
+    metas = [probe(f) for f in files]
+    w, h = int(metas[0].get("width") or 0), int(metas[0].get("height") or 0)
+    if not w or not h:
+        raise RuntimeError("读不到第一段的尺寸")
+    w, h = w - w % 2, h - h % 2
+    audio = all(m.get("audio") for m in metas)
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for f in files:
+        cmd += ["-i", str(f)]
+    fc = ""
+    for i in range(len(files)):
+        fc += f"[{i}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];"
+        if audio:
+            fc += f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}];"
+    fc += "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(len(files)))
+    fc += f"concat=n={len(files)}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
+    cmd += ["-filter_complex", fc, "-map", "[v]"] + (["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] if audio else [])
+    cmd += ["-c:v", "libx264", "-crf", str(out_crf()), "-preset", "medium", "-pix_fmt", "yuv420p", str(out)]
+    r = run(cmd, timeout=3600)
+    if not Path(out).exists():
+        raise RuntimeError(r.stderr.decode("utf-8", "replace")[-200:])
+    return str(out)
+
+
+def run_copy(job):
+    """分镜 md 的「原片直出」块：不生成，直接把参考视频的这一段放进成片。"""
+    trim = job.get("trim") or {}
+    if not trim.get("path"):
+        raise RuntimeError("原片直出需要参考视频")
+    job["stage"] = "截取视频"
+    log(f"原片直出 {float(trim['start']):.1f}–{float(trim['end']):.1f}s")
+    new = trim_video(trim["path"], trim["start"], trim["end"], job["id"])
+    out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{job['id'][:6]}.mp4"
+    shutil.move(new, out)
+    job["out"] = str(out)
+    job["out_meta"] = probe(out)
+    job["poster"] = make_poster(out, "video")
+
+
+def chain_done(job):
+    """分镜 md 的一块跑完：记下成片；最后一块跑完后按顺序合并，合并结果单独记一条历史。"""
+    ch = job.get("chain") or {}
+    cid = ch.get("id")
+    if not cid:
+        return
+    outs = CHAINS.setdefault(cid, {})
+    if job.get("status") == "done" and job.get("out") and Path(job["out"]).is_file():
+        outs[int(ch.get("index") or 0)] = job["out"]
+    if not ch.get("last"):
+        return
+    CHAINS.pop(cid, None)
+    total = int(ch.get("total") or 0)
+    if not ch.get("merge") or job.get("cancel") or len(outs) < 2:
+        return
+    files = [outs[i] for i in sorted(outs)]
+    if len(files) < total:
+        log(f"分镜 md：{total} 块里有 {total - len(files)} 块没有成片，合并结果里会缺这些块")
+    t0 = time.time()
+    out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{cid[:6]}_merged.mp4"
+    try:
+        log(f"分镜 md：合并 {len(files)} 块…")
+        merge_videos(files, out)
+    except Exception as e:
+        log(f"分镜 md：合并失败：{e}")
+        return
+    meta = probe(out)
+    rec = {"id": uuid.uuid4().hex, "tab": job["tab"], "status": "done", "error": None, "form": job.get("form"), "profile": job.get("profile"),
+           "request": {"prompt": f"分镜 md 合并 · {len(files)} 块", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
+           "trim": None, "cut": None, "expand": False, "prompt_sent": None, "request_sent": None,
+           "out": str(out), "out_meta": meta, "poster": make_poster(out, "video"), "result": None, "merged": True,
+           "created_at": t0, "started_at": t0, "render_started": t0, "finished_at": time.time(), "star": False}
+    with HIST_LOCK:
+        HISTORY.insert(0, rec)
+    save_history()
+    log(f"分镜 md：已合并成 {out.name}")
 
 
 # ---------------------------------------------------------------- 提示词补齐（固定规则，不调用大模型）
@@ -1201,11 +1356,19 @@ def run_job(job):
     names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "img": "生图"}
     log(f"开始任务 {job['id'][:6]} · {names.get(job['tab'], job['tab'])} · {req.get('frames') or 1} 帧 · {req.get('size') or '跟随素材'}")
     log("提示词：" + (req.get("prompt") or "").replace("\n", " ")[:120])
+    if job.get("copy"):
+        return run_copy(job)
     trim = job.get("trim")
     if trim and trim.get("path"):
         job["stage"] = "截取视频"
         log(f"截取参考视频 {float(trim['start']):.1f}–{float(trim['end']):.1f}s")
         new = trim_video(trim["path"], trim["start"], trim["end"], job["id"], trim.get("need"))
+        if job.get("blur"):
+            job["stage"] = "脸部模糊"
+            log("脸部模糊：逐帧找脸…")
+            new, job["blur_stats"] = blur_ref(new, job["blur"], job["id"])
+            if job.get("cancel"):
+                raise RuntimeError("已取消")
         req["refs"] = [new if r == trim["path"] else r for r in req.get("refs", [])]
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
@@ -1250,6 +1413,7 @@ def run_job(job):
             log(f"开了长视频分窗口：tela 分窗口时不支持 CFG 大于 1，已把 CFG {req.get('cfg')} 改成 1")
         req["cfg"] = 1
         req.pop("prompt_neg", None)
+    ch = job.get("chain") or {}
     job["stage"] = "编码"
     job["render_started"] = time.time()
     job["log_start"] = TELA.log_seq
@@ -1262,6 +1426,10 @@ def run_job(job):
     job["request_sent"] = req
     log("已发给 tela，开始生成…")
     res = TELA.post("/render", req)
+    if ch and req.get("first_frame") and not res.get("ok") and not job.get("cancel"):
+        log(f"带首帧生成失败（{res.get('error') or '未知错误'}），去掉首帧再试一次")
+        req.pop("first_frame", None)
+        res = TELA.post("/render", req)
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if not res.get("ok"):
@@ -1271,7 +1439,7 @@ def run_job(job):
         job["stage"] = "收尾"
         meta = {"v": 1, "tab": job["tab"], "prompt": job["request"].get("prompt"), "prompt_sent": job.get("prompt_sent"),
                 "expand": bool(job.get("expand")), "request": {k: v for k, v in req.items() if k != "out"},
-                "profile": prof, "trim": job.get("trim"), "cut": job.get("cut"), "form": job.get("form"),
+                "profile": prof, "trim": job.get("trim"), "cut": job.get("cut"), "blur": job.get("blur"), "form": job.get("form"),
                 "result": res, "created": time.strftime("%Y-%m-%d %H:%M:%S")}
         try:
             if job.get("cut") and ext == ".mp4":
@@ -1304,12 +1472,16 @@ def worker():
         with QUEUE_LOCK:
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
-                                       "request_sent", "out", "out_meta", "poster", "result",
+                                       "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at")}
         rec["star"] = False
         with HIST_LOCK:
             HISTORY.insert(0, rec)
         save_history()
+        try:
+            chain_done(job)
+        except Exception as e:
+            log(f"分镜 md 收尾出错：{e}")
 
 
 threading.Thread(target=worker, daemon=True).start()
@@ -1323,7 +1495,7 @@ def job_brief(job):
         "prompt": req.get("prompt", "")[:120], "frames": req.get("frames"), "size": req.get("size"),
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
-        "thumb": job.get("thumb"),
+        "thumb": job.get("thumb"), "chain": job.get("chain"),
     }
 
 
@@ -1479,7 +1651,7 @@ class Handler(BaseHTTPRequestHandler):
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
-            "gpu": GPU, "current": brief, "queue": queued,
+            "gpu": GPU, "sys": SYS, "current": brief, "queue": queued,
         }
 
     # --------------------------------------------------------- POST
@@ -1548,6 +1720,36 @@ class Handler(BaseHTTPRequestHandler):
         TELA.stop()
         return self.send_json({"ok": True})
 
+    def post_api_release(self):
+        """一键释放。mode=all：停掉 tela（显存和它占的内存都放掉）+ 整理系统内存；mode=vram：只让 tela 把显存腾出来。"""
+        mode = self.read_json().get("mode") or "all"
+        if CURRENT["job"]:
+            return self.send_json({"ok": False, "error": "有任务正在生成，等它跑完或先取消"}, 409)
+        v0, r0 = GPU.get("mem_used"), (_ram()[0] if os.name == "nt" else None)
+        if mode == "vram":
+            if not TELA.alive():
+                return self.send_json({"ok": False, "error": "tela 没有运行，显存不是它占的"}, 400)
+            res = TELA.post("/free", {}, timeout=60)
+            if not res.get("ok"):
+                return self.send_json({"ok": False, "error": res.get("error") or "tela 没有释放成功"}, 500)
+        else:
+            TELA.stop()
+            try:
+                if os.name == "nt":
+                    trim_memory()
+            except Exception as e:
+                log(f"整理内存时出错：{e}")
+        time.sleep(2.5)                                          # 等显存和内存的读数更新
+        v1, r1 = GPU.get("mem_used"), (_ram()[0] if os.name == "nt" else None)
+        parts = []
+        if v0 is not None and v1 is not None:
+            parts.append(f"显存 {max(0, v0 - v1) / 1024:.1f} GB")
+        if mode != "vram" and r0 is not None and r1 is not None:
+            parts.append(f"内存 {max(0, r0 - r1) / 1024:.1f} GB")
+        msg = "已释放：" + "，".join(parts) if parts else "已释放"
+        log(("一键释放显存和内存 · " if mode != "vram" else "释放显存 · ") + msg)
+        return self.send_json({"ok": True, "message": msg})
+
     def post_api_free(self):
         if not TELA.alive():
             return self.send_json({"ok": False, "error": "tela 没有运行"}, 400)
@@ -1569,13 +1771,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "error": f"素材不存在：{Path(p).name}"}, 400)
         job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
-               "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time()}
+               "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
+               "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None, "copy": bool(body.get("copy")),
+               "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None}
         with QUEUE_LOCK:
             QUEUE.append(job)
             QUEUE_LOCK.notify()
             n = len(QUEUE) + (1 if CURRENT["job"] else 0)
         log(f"收到任务 {job['id'][:6]}" + (f"，排在第 {n} 个" if n > 1 else ""))
         return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_blur_preview(self):
+        """预览：参考视频的这一段做完脸部模糊是什么样，哪些时间段没找到脸。"""
+        body = self.read_json()
+        p = safe_file(body.get("path", ""))
+        if not p:
+            return self.send_json({"ok": False, "error": "参考视频不存在"}, 404)
+        if CURRENT["job"] and (CURRENT["job"].get("stage") in ("截取视频", "脸部模糊")):
+            return self.send_json({"ok": False, "error": "正在给任务处理参考视频，等它过了这一步再预览"}, 409)
+        jid = uuid.uuid4().hex
+        try:
+            clip = trim_video(p, float(body.get("start") or 0), float(body.get("end") or 0), jid)
+            out, st = blur_ref(clip, body.get("setting") or "auto", jid)
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)}, 500)
+        return self.send_json({"ok": True, "path": out, "stats": st})
 
     def post_api_expand(self):
         """预览：这句提示词会被补齐成什么样。"""

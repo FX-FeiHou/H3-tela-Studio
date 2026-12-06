@@ -104,7 +104,7 @@ const TURBO_REF = { file: 'H3/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf1
 
 const TABS = {
   ref: {
-    name: '人物替换 / 动作迁移', short: '人物替换', icon: 'users',
+    name: '人物替换 / 多图参考 / 动作迁移', short: '人物替换', label: '人物替换/多图参考', icon: 'users',
     slots: [
       { key: 'pics', label: '人物图', kind: 'image', multi: true, tip: '按顺序对应 <Picture 1>、<Picture 2>…，可放全身图 + 脸部特写' },
       { key: 'video', label: '参考视频', kind: 'video', tip: '动作来源，对应 <Video 1>。可以只截其中一段' },
@@ -594,6 +594,7 @@ function renderComposerBar() {
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
     `<button class="tok plain" data-load="1" title="选一个以前生成的视频或图片（也可以直接拖到提示词框里），把当时的提示词、素材和全部参数读回来">${ic('folder', 's')}读取参数</button>` +
+    (tab === 'ref' ? `<button class="tok plain" data-shotmd="1" title="读取 Easy H3 节点用的分镜 md：每个 FEIHOU_SHOT 块显示在提示词框上面，可以逐块查看和修改；点「生成」后每块按自己的时间段和提示词排成一个任务。带 @continue 的块会打开长视频分窗口">${ic('doc', 's')}分镜 md</button>` : '') +
     (tab === 'ref' ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
       (s.autoFill ? `<button class="tok plain" data-fillv="1" title="看看这句话补齐后实际发给 tela 的提示词">预览</button>` : '') : '') +
     `<span class="grow"></span>${oneLiner() ? `<button class="tok plain warn" data-tpl="1" title="tela 文档：Ref2VA 用一句话提示词时，经常原样照抄参考视频，少步数 LoRA 下更明显；它要的是六段式">${ic('alert', 's')}一句话提示词可能换不掉人，换不掉就用六段式</button>` : ''}<span class="cnt num">${s.prompt.length} 字</span></div>` +
@@ -790,6 +791,7 @@ function bindComposer() {
     if (b.dataset.fill) { S().autoFill = !S().autoFill; save(); return renderComposerBar(); }
     if (b.dataset.fillv) return previewFill();
     if (b.dataset.load) return pickMeta();
+    if (b.dataset.shotmd) return pickShotMd();
   });
   // 把以前生成的文件拖到提示词区，读回当时的参数
   const comp = $('#composer');
@@ -837,7 +839,7 @@ function renderComposer() {
   const s = S();
   $('#prompt').value = s.prompt; $('#prompt').placeholder = TABS[tab].ph;
   $('#neg').value = s.neg; $('#negWrap').classList.toggle('hidden', !s.showNeg);
-  autoGrow(); renderComposerBar();
+  autoGrow(); renderComposerBar(); renderMdStrip();
 }
 function userTpls() { try { return JSON.parse(localStorage.getItem('h3tela_tpl') || '{}'); } catch (e) { return {}; } }
 function templateMenu(anchor) {
@@ -943,6 +945,9 @@ function renderInspector() {
       <button class="sq ${s.seedLock ? 'on' : ''}" id="lock" title="${s.seedLock ? '已固定，点一下改成每次随机' : '每次随机，点一下固定'}">${ic(s.seedLock ? 'lock' : 'unlock')}</button></div></div>`;
   if (T.audio) h += `<div class="f"><div class="lb">声音</div><div class="seg">${T.audio.map(([v, n]) => `<button data-audio="${v}" class="${s.audio === v ? 'on' : ''}">${n}</button>`).join('')}</div>
     ${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}</div>`;
+  if (tab === 'ref') h += `<div class="f"><div class="lb">原片脸部模糊<button class="link" id="blurPv" style="margin-left:auto" title="看看参考视频选中的这一段模糊后的样子，以及哪些时间段没找到脸">预览</button></div>
+    <div class="seg">${[['', '关'], ['auto', '自动'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5']].map(([v, n]) => `<button data-fblur="${v}" class="${(s.faceBlur || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+    <div class="hint">人物替换时脸不像人物图、总带着原片的长相，就打开。生成前先把参考视频里的脸模糊掉，动作和表情还在。数字越大越糊，“自动”按脸的大小定。</div></div>`;
   h += `</div>`;
   // —— 长视频
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
@@ -968,6 +973,7 @@ function bindInspector() {
     const s = S(), b = e.target.closest('button, [data-lpick], [data-ppick]'); if (!b) return;
     const d = b.dataset;
     if (b.id === 'pkCkpt') return pickCkpt(b);
+    if (b.id === 'blurPv') return previewBlur();
     if (b.id === 'addLora') return pickLora(b, null);
     if (d.lpick !== undefined) return pickLora(b, +d.lpick);
     if (d.ppick !== undefined) return pickLora(b, null, +d.ppick);
@@ -979,6 +985,7 @@ function bindInspector() {
     else if (d.side) s.side = +d.side;
     else if (d.cnt) s.count = clamp(s.count + +d.cnt, 1, 12);
     else if (d.audio) s.audio = d.audio;
+    else if (d.fblur !== undefined) s.faceBlur = d.fblur;
     else if (d.sampler !== undefined) s.sampler = d.sampler;
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
@@ -1127,13 +1134,17 @@ function renderStage() {
     if (res && tab === 'fl') tl += `<div class="seg-mini"><button data-view="result" class="on">${ic('single', 's')}结果</button><button data-view="frames">${ic('frames', 's')}首尾帧</button></div>`;
   }
   if (res) tl += `<button class="gbtn" id="fullBtn" title="全屏查看">${ic('max', 's')}</button>`;
+  if (h) tl += `<button class="gbtn" id="clrPrev" title="清空预览，回到空白。成片还在历史里">${ic('x', 's')}清除预览</button>`;
   const amb = (h && h.status === 'done' && (h.poster || (isImg(h.out) && h.out))) || (guide && guide.poster) || null;
   st.innerHTML = html; tools.innerHTML = tl;
   st.classList.toggle('duo', $$('.pane', st).length === 2); st.classList.toggle('has-res', !!res); st.dataset.tab = tab;
   const ambEl = $('#amb'); if (amb) ambEl.style.backgroundImage = `url('${fileUrl(amb)}')`; ambEl.classList.toggle('on', !!amb);
   bindStage(guide);
   renderResbar(h);
+  const cp = $('#clrPrev'); if (cp) cp.onclick = () => { sel[tab] = '-'; save(); renderStage(); renderDock(true); };   // '-' = 特意清空，切换页面回来也不自动选最新的
 }
+// 把一条历史放到中间预览（不在当前页的先切过去）
+function previewHist(h) { if (!h) return; if (h.tab !== tab) switchTab(h.tab); sel[h.tab] = h.id; save(); renderStage(); renderDock(true); }
 function mediaPane(p, label, res, twin) {
   if (twin && !isImg(p)) return `<div class="pane rpane"><div class="pane-label res"><i></i>${label}</div><div class="gbox">${playerHtml(fileUrl(p), '')}</div><div class="gspace"></div></div>`;
   return `<div class="pane"><div class="pane-label ${res ? 'res' : ''}"><i></i>${label}</div>${isImg(p) ? `<img class="media" src="${fileUrl(p)}" data-full="${esc(p)}" style="cursor:zoom-in">` : playerHtml(fileUrl(p), '')}</div>`;
@@ -1189,7 +1200,7 @@ function resultPlaceholder(h, guide) {
   const inner = `<div class="g-in">${ic('spark', 'l')}<b>成片会出现在这里</b><span>写好提示词，点「生成」</span></div>`;
   // 有参考视频时和成片用同一套结构：上面一个量得出大小的盒子，下面留出和裁剪条一样高的空位，占位框就不会出框
   if (guide) return `<div class="pane rpane"><div class="pane-label res"><i></i>结果</div><div class="gbox"><div class="ghost" style="aspect-ratio:${ar};--arn:${m.width && m.height ? m.width / m.height : 9 / 16}">${inner}</div></div><div class="gspace"></div></div>`;
-  return `<div class="pane"><div class="pane-label res"><i></i>结果</div><div class="ghost" style="aspect-ratio:${ar}"><div class="g-in">${ic('spark', 'l')}<b>成片会出现在这里</b><span>写好提示词，点「生成」</span></div></div></div>`;
+  return `<div class="pane rpane"><div class="pane-label res"><i></i>结果</div><div class="ghost gfill">${inner}</div></div>`;
 }
 const emptyHtml = (t, p) => `<div class="empty">${ART}<h3>${t}</h3><p>${p}</p></div>`;
 const errHtml = h => `<div class="empty err">${ART}<h3>${h.status === 'cancelled' ? '这条任务已取消' : '这条任务失败了'}</h3><p>${esc(h.error || '')}</p></div>`;
@@ -1301,14 +1312,16 @@ function reuse(h) {
 }
 
 // ================================================================== 提交
-function buildJobs() {
+function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词、用哪几张图、取视频的哪一段都由它定，其余用页面设置
   const T = TABS[tab], s = S(), pr = presetOf();
-  const miss = T.need(s); if (miss) throw new Error(miss);
-  if (!s.prompt.trim()) throw new Error('先写提示词');
+  if (!o) {
+    const miss = T.need(s); if (miss) throw new Error(miss);
+    if (!s.prompt.trim()) throw new Error('先写提示词');
+  }
   const prof = profileOf();
   if (!prof.checkpoint) throw new Error('没有找到主模型，检查设置里的模型目录');
   for (const l of presetLoras()) if (!l.file) throw new Error(`「${pr.name}」要用的 LoRA 不在模型目录里：${baseName(l.want)}。放进 models/loras，或在下面的 LoRA 里点它另选一个文件`);
-  const req = { prompt: s.prompt.trim() };
+  const req = { prompt: o ? o.prompt : s.prompt.trim() };
   if (s.neg.trim()) req.prompt_neg = s.neg.trim();
   let trim = null, cut = null;
   if (tab === 'fl') {
@@ -1316,20 +1329,28 @@ function buildJobs() {
     if (s.assets.last[0]) req.last_frame = s.assets.last[0].path;
   } else {
     const refs = [];
-    T.slots.forEach(sl => s.assets[sl.key].forEach(x => refs.push(x.path)));
+    T.slots.forEach(sl => s.assets[sl.key].forEach((x, i) => {
+      if (o && sl.key === 'pics' && o.pics && !o.pics.includes(i + 1)) return;
+      if (o && sl.key === 'video' && (!o.video || o.pass)) return;
+      refs.push(x.path);
+    }));
     if (refs.length) req.refs = refs;
+    if (o && o.first && s.assets.pics[o.first - 1]) req.first_frame = s.assets.pics[o.first - 1].path;
   }
-  const g = tab === 'ref' && guideOf();
-  if (g) {
+  const g = tab === 'ref' && (o ? (o.video && guideOf() ? { ...guideOf(), trim: { s: o.video.s, e: o.video.e } } : null) : guideOf());
+  if (g && o && o.pass) trim = { path: g.path, start: o.video.s, end: o.video.e };
+  else if (g) {
     // 参考片段按「要生成的帧数」截（比选区多出不到一秒），成片出来后再裁回选区的长度
     const tr = trimOf(g), need = trimFrames(g) / FPS, cl = cutLen(g);
     trim = { path: g.path, start: tr.s, end: Math.min(tr.d, tr.s + need + 0.05), need };
     if (need - cl > 0.02) cut = +cl.toFixed(3);
   }
   const sz = currentSize(); if (sz.size) req.size = sz.size;
-  if (!T.image) req.frames = refFrames();
-  if (T.audio) req.audio = s.audio;
-  if (T.window && s.winOn) { req.window_frames = +s.winFrames; req.window_overlap = +s.winOverlap; }
+  if (!T.image) req.frames = o ? (g ? trimFrames(g) : framesFor(o.len)) : refFrames();
+  if (o && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
+  if (T.audio) req.audio = (o && o.audio) || s.audio;
+  if (o && !g && req.audio === 'forced') req.audio = 'generate';          // 这一块不送参考视频，没有原声可用
+  if (T.window && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
   const sampler = s.sampler || pr.sampler; if (sampler) req.sampler = sampler;
   const cfg = s.cfg !== '' ? s.cfg : pr.cfg; if (cfg !== undefined && cfg !== '') req.cfg = +cfg;
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
@@ -1340,7 +1361,8 @@ function buildJobs() {
   if (pr.shift) opts.push('shift=' + pr.shift);
   if (opts.length) req.options = opts;
   const n = T.image ? s.count : 1, seed0 = s.seedLock ? +s.seed : -1;
-  return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: deep(s), trim, cut, expand: !!(s.autoFill && canFill()), looks: looksOf(tab) }));
+  return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: o ? { ...deep(s), prompt: o.prompt, autoFill: false } : deep(s), trim, cut, expand: !o && !!(s.autoFill && canFill()), looks: looksOf(tab),
+    blur: (tab === 'ref' && g && !(o && o.pass) && (o && o.blur != null ? o.blur : s.faceBlur)) || null }));
 }
 async function enqueue(job) {
   const r = await api('/api/jobs', job);
@@ -1348,6 +1370,7 @@ async function enqueue(job) {
   return true;
 }
 async function submit() {
+  if (MDM && tab === 'ref') return runShotMd();
   armSound();
   let jobs;
   try { jobs = buildJobs(); } catch (e) { return toast(e.message, 'err'); }
@@ -1379,24 +1402,31 @@ function estimate(job) {
 function renderStatus() {
   const st = STATUS, t = st.tela || {}, cur = st.current, g = st.gpu || {};
   let cls = t.state, txt;
-  if (cur) { cls = 'busy'; txt = `生成中 · ${TABS[cur.tab].short}` + (st.queue.length ? ` · 排队 ${st.queue.length}` : ''); }
+  const chOf = j => j && j.chain ? `分镜 ${j.chain.n} · 第 ${j.chain.index + 1}/${j.chain.total} 块` : '';
+  if (cur) { cls = 'busy'; txt = `生成中 · ${chOf(cur) || TABS[cur.tab].short}` + (st.queue.length ? ` · 排队 ${st.queue.length}` : ''); }
   else if (t.state === 'ready') { cls = 'ready'; txt = '就绪 · ' + shortName(t.checkpoint).replace(/^minimax_h3_/, ''); }
   else if (t.state === 'starting') { cls = 'busy'; txt = '正在加载模型…'; }
   else if (t.state === 'error') txt = 'tela 出错 · 点开查看';
   else txt = 'tela 未启动 · 生成时自动启动';
   $('#sDot').className = 'dot ' + cls; $('#sTxt').textContent = txt;
   $('#status').title = t.error || txt;
-  if (g.mem_total) {
-    const p = g.mem_used / g.mem_total * 100;
-    $('#sVram').innerHTML = `<span class="meter"><i style="width:${p}%" class="${p > 85 ? 'hot' : ''}"></i></span><span>显存 <b>${(g.mem_used / 1024).toFixed(1)}</b> / ${Math.round(g.mem_total / 1024)} GB</span>`;
-    $('#sVram').title = `显存 ${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GB` + (g.util != null ? ` · GPU 占用 ${g.util}%` : '');
+  {
+    const sy = st.sys || {}, parts = [], tips = [];
+    const stat = (k, v, p, c) => `<span class="st ${c}"><span>${k}<b>${v}</b></span><i><u style="width:${clamp(p, 0, 100)}%"></u></i></span>`;
+    const gb = (a, b, dp) => `${(a / 1024).toFixed(dp)}/${Math.round(b / 1024)}G`;
+    if (sy.cpu != null) { parts.push(stat('CPU', Math.round(sy.cpu) + '%', sy.cpu, 'c1')); tips.push(`CPU 占用 ${Math.round(sy.cpu)}%`); }
+    if (g.util != null) { parts.push(stat('GPU', g.util + '%', g.util, 'c2')); tips.push(`GPU 占用 ${g.util}%` + (g.name ? `（${g.name}）` : '')); }
+    if (sy.ram_total) { parts.push(stat('内存', gb(sy.ram_used, sy.ram_total, 0), sy.ram_used / sy.ram_total * 100, 'c3')); tips.push(`内存 ${(sy.ram_used / 1024).toFixed(1)} / ${(sy.ram_total / 1024).toFixed(0)} GB`); }
+    if (g.mem_total) { parts.push(stat('显存', gb(g.mem_used, g.mem_total, 1), g.mem_used / g.mem_total * 100, 'c4')); tips.push(`显存 ${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GB`); }
+    if (g.temp != null) { parts.push(stat('', g.temp + '°', g.temp, 'c5 tmp')); tips.push(`显卡温度 ${g.temp}°C`); }
+    if (parts.length) { $('#sVram').innerHTML = `<span class="sys">${parts.join('')}</span>`; $('#sVram').title = tips.join(' · '); }
   }
   // 进度浮层
   const run = $('#run');
   document.body.classList.toggle('busy', !!cur);
   if (cur) {
     run.classList.remove('hidden');
-    const est = cur.stage === '加载模型' || cur.stage === '截取视频' ? null : estimate(cur);
+    const est = cur.stage === '加载模型' || cur.stage === '截取视频' || cur.stage === '脸部模糊' ? null : estimate(cur);
     let stage = cur.stage, pct = null, eta = '';
     if (est && cur.render_elapsed) {
       const f = cur.render_elapsed / est.total;
@@ -1407,12 +1437,13 @@ function renderStatus() {
       eta = left > 0 ? `约剩 ${mmss(left)}` : '快好了';
     } else if (cur.stage === '加载模型') eta = '第一次加载约 25 秒';
     else if (cur.stage === '截取视频') eta = '用 ffmpeg 截取片段';
+    else if (cur.stage === '脸部模糊') eta = '逐帧找脸并模糊';
     else eta = '第一次跑这种设置，暂无预估';
     const idx = STEPS.indexOf(stage);
-    run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
+    run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
       <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX">取消</button></div>
       <div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct || 30}%"></i></div>
-      <div class="run-steps">${stage === '截取视频' ? '<span class="on">截取视频</span><em></em>' : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
+      <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
     $('#runX').onclick = () => cancelJob(cur.id);
   } else run.classList.add('hidden');
 
@@ -1431,6 +1462,9 @@ function renderStatus() {
     });
   }
   renderDock();
+  // 分镜条上的「生成中 / 排队 / 完成」跟着队列变
+  const sig = MDM ? [curId, cur && cur.stage ? 1 : 0, st.queue.map(q => q.id).join(','), HIST.length].join('|') : '';
+  if (MDM && sig !== MDM.sig) { MDM.sig = sig; renderMdStrip(); }
 }
 async function poll() {
   try { STATUS = await api('/api/status'); renderStatus(); }
@@ -1438,6 +1472,21 @@ async function poll() {
 }
 async function cancelJob(id) { const r = await api('/api/jobs/cancel', { id }); toast(r.ok ? '已取消' : r.error, r.ok ? 'info' : 'err'); poll(); }
 
+// 一键释放：显存 + 内存（停掉 tela，顺带让各程序交还闲置内存），或者只腾显存
+async function releaseMem(mode) {
+  const x = await api('/api/release', { mode });
+  toast(x.ok ? x.message : x.error, x.ok ? 'ok' : 'err', 5200); poll();
+}
+function freeMenu() {
+  const r = $('#bFree').getBoundingClientRect();
+  menu(r.left - 150, r.bottom + 6, [
+    ['一键释放显存和内存', () => releaseMem('all'), 'zap'],
+    ['只释放显存（模型留在内存，下次更快）', () => releaseMem('vram'), 'cpu'],
+    '-',
+    ['「一键释放」会停掉 tela，下次生成要重新加载模型', () => { }, null],
+  ]);
+  const b = $$('#menu button').pop(); if (b) { b.style.cursor = 'default'; b.style.color = 'var(--muted)'; b.style.fontSize = '12px'; }
+}
 function statusMenu() {
   const t = STATUS.tela || {}, g = STATUS.gpu || {};
   const r = $('#status').getBoundingClientRect();
@@ -1530,7 +1579,7 @@ function renderDock(force) {
     const d = new Date((h.finished_at || h.created_at) * 1000), m = h.out_meta || {};
     const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     const isSel = (h.id === sel[tab] ? 'sel' : '') + (picked.has(h.id) ? ' pk' : '');
-    const tool = pickMode ? `<span class="ck">${ic('check', 's')}</span>` : `<button class="fdel" data-del="${h.id}" title="删除">${ic('trash', 's')}</button>`;
+    const tool = pickMode ? `<span class="ck">${ic('check', 's')}</span>` : `<button class="fdel" data-del="${h.id}" title="删除">${ic('trash', 's')}</button><button class="fdel fpv" title="放到预览里看">${ic('play', 's')}</button>`;
     if (h.status !== 'done') return `<div class="fc txt ${isSel}" data-h="${h.id}">${tool}<span class="bd fail">${h.status === 'cancelled' ? '已取消' : '失败'}</span><p style="margin-top:14px">${esc(h.error || '')}</p></div>`;
     const ar = m.width && m.height ? `${m.width}/${m.height}` : '16/10';
     return `<div class="fc ${isSel}" data-h="${h.id}" style="--ar:${ar}">
@@ -1544,6 +1593,7 @@ function bindDock() {
   film.addEventListener('click', e => {
     const c = e.target.closest('[data-h]'); if (!c) return;
     if (e.target.closest('[data-del]')) return askDelete([hItem(c.dataset.h)]);
+    if (e.target.closest('.fpv')) { histTip(null); return previewHist(hItem(c.dataset.h)); }   // 只放到中间预览，不弹出放大
     if (pickMode) { picked.has(c.dataset.h) ? picked.delete(c.dataset.h) : picked.add(c.dataset.h); return renderDock(true); }
     sel[tab] = c.dataset.h; save(); renderStage(); renderDock(true); histTip(null);
     const h = hItem(c.dataset.h); if (h && h.status === 'done' && h.out) lightbox(h.out);   // 点一下：放大弹出播放
@@ -1563,6 +1613,7 @@ function bindDock() {
     if (c.dataset.live) return menu(e.clientX, e.clientY, [['取消这个任务', () => cancelJob(c.dataset.live), 'x', 'danger']]);
     const h = hItem(c.dataset.h);
     const items = [
+      ['放到预览里看', () => previewHist(h), 'play'],
       ['复用参数和素材', () => reuse(h), 'copy'],
       ['再来一次（换种子）', () => resultAction('again', h), 'redo'],
     ];
@@ -1793,7 +1844,7 @@ async function openSettings() {
 
 // ================================================================== 标签与整体
 function renderTabs() {
-  $('#tabs').innerHTML = TAB_IDS.map((k, i) => `<button class="tab ${k === tab ? 'active' : ''}" data-tab="${k}" title="${TABS[k].name} · Alt ${i + 1}">${ic(TABS[k].icon)}<span>${TABS[k].short}</span></button>`).join('');
+  $('#tabs').innerHTML = TAB_IDS.map((k, i) => `<button class="tab ${k === tab ? 'active' : ''}" data-tab="${k}" title="${TABS[k].name} · Alt ${i + 1}">${ic(TABS[k].icon)}<span>${TABS[k].label || TABS[k].short}</span></button>`).join('');
   moveInd();
   $$('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
 }
@@ -1822,7 +1873,7 @@ function renderThemeBtn() { $('#bTheme').innerHTML = ic(document.documentElement
 
 async function init() {
   loadState();
-  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
+  $('#bLib').innerHTML = ic('layers'); $('#bLog').innerHTML = ic('terminal'); $('#bFree').innerHTML = ic('zap'); $('#bFree').onclick = e => { e.stopPropagation(); freeMenu(); }; $('#bSet').innerHTML = ic('sliders'); renderThemeBtn();
   $('#bLib2').innerHTML = ic('layers', 's') + '素材库'; $('#bOut').innerHTML = ic('folder', 's') + '输出'; $('#bReset').innerHTML = ic('redo', 's') + '重置';
   $('#dwClose').innerHTML = ic('x');
   renderTabs();
@@ -1971,3 +2022,186 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { cl
   $('#compBar').addEventListener('mouseover', e => { const b = e.target.closest('.tok[data-ins]'); if (b) show(b.dataset.ins.replace(/[<>]/g, ''), b.getBoundingClientRect()); });
   $('#compBar').addEventListener('mouseout', e => { const b = e.target.closest('.tok[data-ins]'); if (b && !b.contains(e.relatedTarget)) hide(); });
 })();
+
+// ================================================================== Easy H3 分镜 md：读取 → 逐块排队 → 续接 → 合并
+const MD_ALIAS = {};
+[['hold', '定格 开头定格'], ['segment', 'segmentation 分段 分段方式'], ['video', '视频 参考视频'], ['sound', '声音 音频输出'], ['passthrough', '原片 原片直出 直出'],
+ ['mode', '模式'], ['aspect', 'aspect_ratio 画幅 画幅比例 比例'], ['first', '首帧 首帧图'], ['transition', '转场 过渡'], ['face_blur', '脸部模糊 模糊 blur faceblur'],
+ ['blur_people', '模糊人物 模糊的人 people'], ['audio', '音频 音频卡']].forEach(([k, a]) => a.split(' ').forEach(x => MD_ALIAS[x] = k));
+const MD_OFF = ['0', 'false', 'no', 'off', '否', '不', '硬切', '不用'];
+const MD_NONE = ['none', 'no', 'off', '0', 'false', '-', '无', '空', '不送', '不用', '关'];
+const MD_SEG = { 不分段: 'whole', 整段: 'whole', 关闭: 'whole', 关: 'whole', whole: 'whole', off: 'whole', 帧窗口: 'chain', 接续: 'chain', chain: 'chain', 上下文窗口: 'context', 上下文: 'context', context: 'context' };
+const MD_SOUND = { source: 'forced', 原声: 'forced', 原声音频: 'forced', generated: 'generate', 生成: 'generate', 生成音频: 'generate' };
+const mdBlur = v => { v = String(v || '').trim().toLowerCase().replace(/[档级]/g, ''); return ['自动', 'auto'].includes(v) ? 'auto' : /^[1-5]$/.test(v) ? v : ['', '0', '关', 'off', 'none', 'no', 'false', '不模糊', '无'].includes(v) ? '' : null; };
+const MD_SKIP = { relay: '@relay 接力', split: '@split 块内再分', transition: '@transition 叠化转场', blur_people: '@blur_people 模糊人物', aspect: '@aspect 画幅', audio: '@audio 音频分块', mode: '@mode 模式' };
+function mdTime(t) {
+  t = String(t || '').trim(); if (!t) return NaN;
+  const p = t.split(/[:：]/).map(Number);
+  return p.length <= 3 && p.every(x => isFinite(x)) ? p.reduce((a, b) => a * 60 + b, 0) : NaN;
+}
+function parseShotMd(text) {
+  const SEN = /^=+\s*FEIHOU_SHOT\s+(\d+)\s*=+\s*$/i, DIR = /^@([A-Za-z_\u4e00-\u9fff]+)(?:(?:\s*[:：=＝]\s*|\s+)(.*?))?\s*$/;
+  const key = k => { k = k.trim().toLowerCase(); return MD_ALIAS[k] || k; };
+  const flag = v => !MD_OFF.includes(String(v || '').trim().toLowerCase());
+  const seg = v => MD_SEG[String(v || '').trim().split(/[\s,，;；、]+/)[0].toLowerCase()] || '';
+  const head = {}, raw = []; let cur = null;
+  for (const ln of String(text).replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const m = SEN.exec(ln.trim());
+    if (m) { cur = { n: +m[1], lines: [] }; raw.push(cur); continue; }
+    if (cur) cur.lines.push(ln);
+    else { const d = DIR.exec(ln.trim()); if (d) head[key(d[1])] = (d[2] || '').trim(); }
+  }
+  // @segment context,window=192,overlap=39 / @分段 上下文窗口 窗口=260 重叠=34：窗口和重叠的帧数也读出来
+  const segNum = v => { const o = {}; String(v || '').split(/[,，;；、\s]+/).forEach(x => { const m = /^(window|length|窗口|长度|overlap|重叠)\s*[=＝:：]\s*(\d+)/i.exec(x); if (m) o[/^(overlap|重叠)$/i.test(m[1]) ? 'ov' : 'win'] = +m[2]; });
+    if (o.ov) o.ov = { 34: 39, 68: 73, 102: 107 }[o.ov] || o.ov; return o; };
+  const md = { hold: 'hold' in head ? Math.max(0, parseFloat(head.hold) || 0) : 0, seg: seg(head.segment), segNum: segNum(head.segment), blur: 'face_blur' in head ? mdBlur(head.face_blur) : null, blocks: [], errors: [], skipped: new Set() };
+  Object.keys(head).forEach(k => { if (MD_SKIP[k] && !(k === 'mode')) md.skipped.add(MD_SKIP[k]); });
+  for (const b of raw) {
+    const d = {}; let start = 0;
+    for (let i = 0; i < b.lines.length; i++) {
+      const t = b.lines[i].trim();
+      if (!t) { start = i + 1; continue; }
+      const m = DIR.exec(t); if (!m) break;
+      d[key(m[1])] = (m[2] || '').trim(); start = i + 1;
+    }
+    let prompt = b.lines.slice(start).join('\n').trim()
+      .replace(/@\s*(?:图片|图像|Picture|Image)\s*(\d+)/gi, '<Picture $1>').replace(/@\s*(?:视频|Video)\s*(\d+)/gi, '<Video $1>').replace(/@\s*(?:音频|音乐|Audio)\s*(\d+)/gi, '<Audio $1>')
+      .replace(/<\s*(?:图片|图像)\s*(\d+)\s*>/g, '<Picture $1>').replace(/<\s*视频\s*(\d+)\s*>/g, '<Video $1>').replace(/<\s*音频\s*(\d+)\s*>/g, '<Audio $1>');
+    if (!('range' in d)) { md.errors.push(`分镜 ${b.n} 缺少 @range`); continue; }
+    const tt = d.range.trim().split(/\s*[-–—~～至]\s*/).map(mdTime);
+    if (tt.length !== 2 || !(tt[1] > tt[0])) { md.errors.push(`分镜 ${b.n} 的 @range 读不懂：${d.range}`); continue; }
+    let pics = null;
+    if ('pictures' in d) pics = (!d.pictures || MD_NONE.includes(d.pictures.toLowerCase())) ? [] : d.pictures.split(/[\s,，;；、]+/).map(x => parseInt(x, 10)).filter(x => x > 0);
+    const blk = { n: b.n, start: tt[0], end: tt[1], pics, prompt,
+      video: !('video' in d && MD_NONE.includes(d.video.toLowerCase())),
+      cont: 'continue' in d && flag(d.continue), pass: 'passthrough' in d && flag(d.passthrough),
+      audio: MD_SOUND[(d.sound || '').toLowerCase()] || '', seg: seg(d.segment), segNum: segNum(d.segment), blur: 'face_blur' in d ? mdBlur(d.face_blur) : null, first: parseInt(d.first, 10) || 0 };
+    if (!blk.pass && !prompt) { md.errors.push(`分镜 ${b.n} 没有提示词`); continue; }
+    Object.keys(d).forEach(k => { if (MD_SKIP[k] && k !== 'mode') md.skipped.add(MD_SKIP[k]); });
+    md.blocks.push(blk);
+  }
+  md.skipped = [...md.skipped];
+  return md;
+}
+// 每一块落到当前页面的素材上：算出取参考视频的哪一段、多少帧，以及这块能不能跑
+function planShotMd(md) {
+  const s = S(), g = guideOf('ref'), d = (g && g.meta && g.meta.duration) || 0, np = s.assets.pics.length;
+  return md.blocks.map(b => {
+    const p = { b, len: b.end - b.start, bad: '', vs: 0, ve: 0 };
+    // @continue 在这里的意思是：这一块打开「长视频分窗口」（不做 Easy H3 那种接上一块尾帧的续接）
+    const win = b.cont ? true : (b.seg || md.seg) ? (b.seg || md.seg) !== 'whole' : null;
+    p.win = win;
+    p.blur = b.video && !b.pass ? (b.blur != null ? b.blur : md.blur != null ? md.blur : (s.faceBlur || '')) : '';      // md 里写了就按 md，没写按页面设置
+    const sn = b.seg ? b.segNum : md.segNum;
+    if (win && sn.win >= 22 && (sn.win - 5) % 17 === 0) { p.winFrames = sn.win; if (sn.ov >= 5 && sn.ov < sn.win && (sn.ov - 5) % 17 === 0) p.winOverlap = sn.ov; }
+    if (b.video || b.pass) {
+      p.vs = Math.max(0, b.start - md.hold); p.ve = b.end - md.hold;
+      if (!g) p.bad = '要用参考视频，但还没放参考视频';
+      else if (p.ve - p.vs < 0.2) p.bad = '这一块落在开头定格的时间里，没有可用的参考视频';
+      else if (p.vs >= d - 0.05) p.bad = `超出参考视频的长度（${d.toFixed(1)} 秒）`;
+      else { p.ve = Math.min(p.ve, d); p.len = p.ve - p.vs; }
+    }
+    if (!p.bad && !b.pass && p.len > MAXF / FPS + 0.02) p.bad = `这一块 ${p.len.toFixed(1)} 秒，一次最多 ${(MAXF / FPS).toFixed(0)} 秒`;
+    const want = (b.pics || []).concat(b.first ? [b.first] : []);
+    if (!p.bad && !b.pass && want.some(i => i > np)) p.bad = `要用图片 ${Math.max(...want)}，现在只放了 ${np} 张人物图`;
+    p.frames = b.pass ? Math.round(p.len * FPS) : framesFor(p.len);
+    return p;
+  });
+}
+// 读进来的分镜 md：显示在提示词框上面，点哪一块，提示词框里就是哪一块的提示词（可以改）。点「生成」才开始跑
+let MDM = null;          // { name, md, cur, on: [勾选], own: 读 md 之前提示词框里的内容, merge }
+function pickShotMd() {
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.md,.markdown,.txt,text/markdown,text/plain';
+  inp.onchange = async () => { const f = inp.files[0]; if (!f) return; try { loadShotMd(f.name, await f.text()); } catch (e) { toast('读取失败：' + e.message, 'err'); } };
+  inp.click();
+}
+function loadShotMd(name, text) {
+  const md = parseShotMd(text);
+  if (!md.blocks.length) return toast(md.errors[0] || '这个文件里没有找到分镜块（===== FEIHOU_SHOT 1 ===== 这样的分隔行）', 'err', 6000);
+  const st = ST.ref;
+  if (MDM) st.prompt = MDM.own;
+  MDM = { name, md, cur: 0, on: md.blocks.map(() => true), own: st.prompt, merge: md.blocks.length > 1 };
+  st.prompt = md.blocks[0].prompt;
+  if (tab !== 'ref') switchTab('ref'); else renderComposer();
+  toast(`已读取 ${md.blocks.length} 个分镜块，检查后点「生成」开始`, 'info', 4200);
+}
+function mdKeep() { if (MDM && tab === 'ref') MDM.md.blocks[MDM.cur].prompt = S().prompt; }
+function mdSelect(i) { mdKeep(); MDM.cur = i; ST.ref.prompt = MDM.md.blocks[i].prompt; renderComposer(); }
+function mdExit() { ST.ref.prompt = MDM.own; MDM = null; save(); renderComposer(); }
+function renderMdStrip() {
+  const el = $('#mdStrip'); if (!el) return;
+  const show = !!MDM && tab === 'ref';
+  el.classList.toggle('hidden', !show); if (!show) { el.innerHTML = ''; return; }
+  const md = MDM.md, plans = planShotMd(md), tm = t => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
+  const n = plans.filter((p, i) => MDM.on[i] && !p.bad).length;
+  const cid = MDM.cid, same = j => j && j.chain && j.chain.id === cid;
+  const stateOf = n => { if (!cid) return '';
+    if (same(STATUS.current) && STATUS.current.chain.n === n) return 'run';
+    if ((STATUS.queue || []).some(q => same(q) && q.chain.n === n)) return 'wait';
+    const h = HIST.find(x => same(x) && x.chain.n === n); return h ? (h.status === 'done' ? 'done' : 'fail') : ''; };
+  const chip = (p, i) => { const b = p.b, stt = stateOf(b.n);
+    const tags = [b.pass ? '原片直出' : '', !b.video && !b.pass ? '不送视频' : '', b.pics ? (b.pics.length ? '图片 ' + b.pics.join('、') : '不送图片') : '', b.first ? '首帧=图片 ' + b.first : '',
+      p.win === true ? '分窗口' + (p.winFrames ? ' ' + p.winFrames : '') : p.win === false ? '不分段' : '', b.audio ? (b.audio === 'forced' ? '原声' : '生成声音') : '', p.blur ? '脸部模糊 ' + (p.blur === 'auto' ? '自动' : p.blur + ' 档') : ''].filter(Boolean);
+    return `<div class="mdc ${i === MDM.cur ? 'on' : ''} ${p.bad ? 'bad' : ''} ${stt ? 's-' + stt : ''}" data-mdi="${i}" title="${esc(p.bad || '点一下，在下面看和改这一块的提示词')}">
+      <input type="checkbox" data-mdk="${i}" ${p.bad ? 'disabled' : MDM.on[i] ? 'checked' : ''} title="生成时要不要跑这一块">
+      <b>${b.n}</b>${stt ? `<em class="mds-s">${{ run: '生成中', wait: '排队中', done: '已完成', fail: '没跑成' }[stt]}</em>` : ''}<span class="num">${tm(b.start)}–${tm(b.end)} · ${p.len.toFixed(1)} 秒 · ${p.frames} 帧</span>${tags.map(t => `<i>${esc(t)}</i>`).join('')}</div>`; };
+  const cur = plans[MDM.cur];
+  el.innerHTML = `<div class="mds-h">${ic('doc', 's')}<b>分镜 md</b><span class="mds-n" title="${esc(MDM.name)}">${esc(MDM.name)}</span>
+      <span class="mds-t">点「生成」后按顺序跑勾选的 ${n} 块，其余参数用页面设置</span><span class="grow"></span>
+      <label class="mds-m" title="全部跑完后，把各块按顺序接成一个视频"><input type="checkbox" id="mdMerge" ${MDM.merge ? 'checked' : ''}>跑完合并</label>
+      <button class="link" data-mdx="1" title="退出分镜 md，提示词框恢复成读取之前的内容">退出</button></div>
+    <div class="mds-l">${plans.map(chip).join('')}</div>
+    ${cur && cur.bad ? `<div class="hint warn">分镜 ${cur.b.n} 现在跑不了：${esc(cur.bad)}</div>` : ''}
+    ${md.errors.length ? `<div class="hint warn">${md.errors.map(esc).join('；')}</div>` : ''}
+    ${md.skipped.length ? `<div class="hint">这些字段这里不处理，已忽略：${md.skipped.map(esc).join('、')}</div>` : ''}`;
+}
+async function runShotMd() {
+  mdKeep();
+  const rows = planShotMd(MDM.md).filter((p, i) => MDM.on[i] && !p.bad), cid = Math.random().toString(16).slice(2, 10) + Date.now().toString(16), jobs = [];
+  const mine = MDM.cid && [STATUS.current, ...(STATUS.queue || [])].filter(j => j && j.chain && j.chain.id === MDM.cid).length;
+  if (mine && !(await askBox('这个分镜 md 还有任务没跑完', { sub: `还有 ${mine} 块在生成或排队。再点一次会把勾选的块重新排一遍。`, ok: '再排一遍', cancel: '不排了' }))) return;
+  if (!rows.length) return toast('没有能跑的分镜块：看一下上面标红的块缺什么', 'err', 5000);
+  const empty = rows.find(p => !p.b.pass && !p.b.prompt.trim()); if (empty) return toast(`分镜 ${empty.b.n} 的提示词是空的`, 'err');
+  const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
+  if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。换一个带 pruned 的。`, 'err', 7000);
+  try {
+    rows.forEach((p, k) => {
+      const b = p.b;
+      const [job] = buildJobs({ prompt: b.prompt.trim() || '原片直出', pics: b.pics, video: (b.video || b.pass) ? { s: p.vs, e: p.ve } : null, len: p.len, audio: b.audio, win: p.win, winFrames: p.winFrames, winOverlap: p.winOverlap, first: b.first, pass: b.pass, blur: p.blur });
+      job.chain = { id: cid, index: k, total: rows.length, n: b.n, merge: !!MDM.merge, last: k === rows.length - 1 };
+      if (b.pass) job.copy = true;
+      jobs.push(job);
+    });
+  } catch (e) { return toast(e.message, 'err', 5000); }
+  armSound();
+  if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  let ok = 0; for (const j of jobs) if (await enqueue(j)) ok++;
+  if (ok) { MDM.cid = cid; MDM.sig = ''; }
+  if (ok) toast(`分镜 md：${ok} 块已加入队列` + (MDM.merge && ok > 1 ? '，跑完后自动合并' : ''), 'info', 4200);
+  poll();
+}
+document.addEventListener('click', e => {
+  const el = e.target.closest('#mdStrip'); if (!el || !MDM) return;
+  const k = e.target.closest('[data-mdk]');
+  if (k) { MDM.on[+k.dataset.mdk] = k.checked; return renderMdStrip(); }
+  if (e.target.id === 'mdMerge') { MDM.merge = e.target.checked; return; }
+  if (e.target.closest('.mds-m')) return;
+  if (e.target.closest('[data-mdx]')) return mdExit();
+  const c = e.target.closest('[data-mdi]'); if (c) mdSelect(+c.dataset.mdi);
+});
+
+// ================================================================== 原片脸部模糊：预览
+async function previewBlur() {
+  const g = guideOf('ref'), s = ST.ref; if (!g) return toast('先放参考视频', 'err');
+  const tr = trimOf(g), set = s.faceBlur || 'auto';
+  toast('正在逐帧找脸并模糊，稍等…', 'info', 6000);
+  let r; try { r = await api('/api/blur_preview', { path: g.path, start: tr.s, end: tr.e, setting: set }); } catch (e) { return toast('预览失败：' + e.message, 'err'); }
+  if (!r.ok) return toast(r.error || '预览失败', 'err', 6000);
+  const st = r.stats || {}, gaps = st.gaps || [];
+  const el = document.createElement('div'); el.className = 'lightbox';
+  el.innerHTML = `<video src="${fileUrl(r.path)}" controls autoplay loop></video><button class="ibtn close">${ic('x')}</button>
+    <div class="lb-note">${st.found ? `脸部模糊 ${esc(st.text || '')} · ${st.found}/${st.frames} 帧找到了脸` : '这一段没有找到脸，不会做模糊'}${
+      gaps.length ? ` · 没找到脸的时间段：${gaps.slice(0, 8).map(([a, b]) => `${a.toFixed(1)}–${b.toFixed(1)} 秒`).join('、')}${gaps.length > 8 ? '…' : ''}` : (st.found ? ' · 全程都找到了' : '')}</div>`;
+  el.onclick = e => { if (e.target === el || e.target.closest('.close')) el.remove(); };
+  document.body.appendChild(el);
+}

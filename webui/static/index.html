@@ -25,6 +25,8 @@
       <i class="dot" id="sDot"></i><span class="txt" id="sTxt">正在连接…</span>
       <span class="sep"></span>
       <span class="vram num" id="sVram"><span>—</span></span>
+      <span class="sep"></span>
+      <button class="sfree" id="bFree" title="释放显存 / 内存"></button>
     </div>
     <button class="ibtn" id="bLib" title="素材库"></button>
     <button class="ibtn" id="bLog" title="tela 日志"></button>
@@ -49,6 +51,7 @@
     </div>
     <div class="split sh" id="spP" title="拖动调整提示词框高度，双击恢复"></div>
     <div class="composer" id="composer">
+      <div class="mdstrip hidden" id="mdStrip"></div>
       <div class="pwrap"><div class="phl" id="promptHl" aria-hidden="true"></div><textarea id="prompt" spellcheck="false"></textarea></div>
       <div class="neg-wrap hidden" id="negWrap"><textarea id="neg" placeholder="反向提示词（不想出现的内容）" spellcheck="false"></textarea></div>
       <div class="comp-bar" id="compBar"></div>
