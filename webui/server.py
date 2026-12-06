@@ -207,14 +207,75 @@ def _junction(target: Path):
     return None
 
 
+def _ascii_name(P: Path):
+    """中文名.safetensors → 保留英文数字部分 + 短校验码：minimax_h3_ref2va__3fa2c1.safetensors（tela 会从文件名认模型类型，英文部分要留着）"""
+    stem = re.sub(r"[^\x21-\x7e]+", "_", P.stem).strip("_ ") or "file"
+    return f"{stem}_{hashlib.sha1(str(P).lower().encode('utf-8')).hexdigest()[:6]}{P.suffix if _is_ascii(P.suffix) else ''}"
+
+
+def _ascii_file(P: Path, store=None):
+    """文件名本身带中文的文件：在同一个盘上建一个英文名的硬链接（不占空间，原文件不动）。
+    store = 指定放链接的文件夹（只试这一个）。建不了硬链接的盘（exFAT、U 盘）上，4GB 以内的文件复制一份到缓存。"""
+    stores = [store] if store else ([CACHE / "ascii"] if CACHE.anchor.lower() == P.anchor.lower() else []) + [Path(P.anchor) / ".h3tela-paths" / "files"]
+    for d in stores:
+        link = d / _ascii_name(P)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            if link.exists():
+                if os.path.samefile(link, P):
+                    return link
+                link.unlink()                        # 同名的旧链接（原文件被换过）：只删我们自己建的这个链接
+            os.link(P, link)
+            return link
+        except OSError:
+            continue
+    if store:
+        return None
+    try:
+        st = P.stat()
+        if st.st_size <= 4 * 2**30:
+            d = CACHE / "ascii"
+            d.mkdir(parents=True, exist_ok=True)
+            link = d / _ascii_name(P)
+            if not (link.is_file() and link.stat().st_size == st.st_size and link.stat().st_mtime >= st.st_mtime):
+                shutil.copy2(P, link)
+            return link
+    except OSError:
+        pass
+    return None
+
+
+def lora_arg(f):
+    """LoRA 是按 models/loras 里的相对名字传给 tela 的。名字带中文的，在 loras/_h3tela_ascii 里建一个英文名的硬链接。"""
+    f = str(f)
+    if _is_ascii(f) or os.name != "nt":
+        return f
+    base = models_dir() / "loras"
+    src = Path(f) if re.match(r"^[A-Za-z]:", f) else base / f
+    link = _ascii_file(src, base / "_h3tela_ascii") if src.is_file() else None
+    if link:
+        log(f"LoRA 名字里有中文，已建立英文名链接：{f} → _h3tela_ascii/{link.name}")
+        return "_h3tela_ascii/" + link.name
+    log(f"LoRA 名字里有中文，英文名链接没建成：{f}。加载失败的话请把文件改成英文名")
+    return f
+
+
 def ascii_path(path):
     """把路径换成 tela 读得了的纯英文路径（内容是同一个）。本来就是纯英文、或者换不了时原样返回。"""
     s = str(path)
     if os.name != "nt" or _is_ascii(s):
         return s
     P = Path(s)
+    if not _is_ascii(P.name) and P.is_file():        # 文件名本身带中文：先换成英文名的硬链接
+        f = _ascii_file(P)
+        if f:
+            P, s = f, str(f)
+            if _is_ascii(s):
+                return s
+        else:
+            log(f"文件名里有中文，tela 读不了，英文名链接也没建成：{P}。请把这个文件改成英文名")
     parts = P.parts
-    dirs = parts if P.is_dir() else parts[:-1]       # 文件名本身带中文的换不了，只换它所在的文件夹
+    dirs = parts if P.is_dir() else parts[:-1]
     bad = [i for i, x in enumerate(dirs) if not _is_ascii(x)]
     if not bad:
         return s
@@ -564,6 +625,8 @@ def scan_models():
         for p in sorted(lr.rglob("*.safetensors"), key=lambda x: x.name.lower()):
             rel = p.relative_to(lr).as_posix()
             low = rel.lower()
+            if low.startswith("_h3tela_ascii/"):     # 给中文名 LoRA 建的英文名链接，不重复列出来
+                continue
             if low.startswith("h3/") or any(k in low for k in ("minimax_h3", "pika_h3", "pi_h3")):
                 loras.append({"file": rel, "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
     return {"checkpoints": ckpts, "loras": loras}
@@ -641,7 +704,7 @@ class TelaServe:
             cmd = [tela_exe(), "serve", "--models", ascii_path(models_dir()),
                    "--checkpoint", ascii_path(checkpoint), "--lora", "none"]
             for f, st, mode in map(lora_key, loras):
-                cmd += ["--lora", f"{ascii_path(f) if re.match(r'^[A-Za-z]:', str(f)) else f}:{st}" + (f":{mode}" if mode else "")]
+                cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
             cmd += ["--spark", self.spark, "--preview", "off"]
             if SETTINGS.get("vram_budget", "auto") != "auto":
