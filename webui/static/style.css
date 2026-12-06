@@ -1217,3 +1217,7 @@ html:not(.theme-dark) .tabs { background:rgba(90,70,160,.07); }
 .mdc.s-done .mds-s { color:var(--ok); }
 .mdc.s-fail .mds-s { color:var(--danger); }
 @keyframes mdpulse { 50% { opacity:.55; } }
+
+/* 素材栏里的分镜 md */
+.acard.mdcard.over { outline:2px dashed var(--accent); outline-offset:2px; }
+.acard.mdcard .t b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

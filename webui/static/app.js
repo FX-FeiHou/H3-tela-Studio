@@ -347,7 +347,11 @@ function renderAssets() {
     return `<div class="slot"><div class="slot-head"><span class="name">${sl.label}</span>${sl.optional ? '<span class="opt">可选</span>' : ''}
       <span class="grow"></span>${tkLabel ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${body}
       ${sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(sl.tip)}</div>` : ''}</div>`;
-  }).join('');
+  }).join('') + (tab === 'ref' ? `<div class="slot"><div class="slot-head"><span class="name">分镜 md</span><span class="opt">可选</span></div>
+      ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
+          <button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
+        : `<div class="drop" data-mdzone="1" data-mdpick="1" style="min-height:72px;flex-direction:row;gap:10px"><div class="big">${ic('doc')}</div><div><b>拖入或点击选择分镜 md</b><br><small>Easy H3 节点用的分镜文件</small></div></div>`}
+      <div class="tip">可选。按 md 里每个分镜块的时间段和提示词逐块生成，点「生成」才开始。</div></div>` : '');
   // 参考视频在中间上传：这里只负责把上传进度同步过去
   if (tab === 'ref') { const u = (UPLOADING['ref:video'] || [])[0], el = $('#gUp'); if (u && !el) renderStage(); else if (u && el) el.textContent = u.pct + '%'; }
 }
@@ -500,8 +504,25 @@ function addItem(t, slot, r, at = null) {
   save();
 }
 
+const isMdFile = f => f && /\.(md|markdown|txt)$/i.test(f.name || '');
+async function dropShotMd(f) { try { loadShotMd(f.name, await f.text()); } catch (e) { toast('读取失败：' + e.message, 'err'); } }
 let _dragTh = null;
 function bindAssets() {
+  {
+    const box = $('#assets'), zone = e => e.target.closest('[data-mdzone]');
+    box.addEventListener('click', e => {
+      if (e.target.closest('[data-mdout]')) { e.stopPropagation(); return mdExit(); }
+      if (e.target.closest('[data-mdpick]')) { e.stopPropagation(); return pickShotMd(); }
+    });
+    box.addEventListener('dragover', e => { const z = zone(e); if (!z || _dragTh) return; e.preventDefault(); z.classList.add('over'); });
+    box.addEventListener('dragleave', e => { const z = zone(e); if (z && !z.contains(e.relatedTarget)) z.classList.remove('over'); });
+    box.addEventListener('drop', e => {
+      const z = zone(e); if (!z) return;
+      e.preventDefault(); z.classList.remove('over');
+      const f = [...e.dataTransfer.files].find(isMdFile);
+      if (f) dropShotMd(f); else toast('这里只能放分镜 md 文件（.md / .txt）', 'err');
+    });
+  }
   for (const box of [$('#assets'), $('#stage')]) {
   box.addEventListener('click', e => {
     const lib = e.target.closest('[data-lib]'); if (lib) { e.stopPropagation(); return openLib(lib.dataset.lib); }
@@ -581,9 +602,10 @@ function renderComposerBar() {
   const n = t.image ? s.count : 1;
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
   const g = tab === 'ref' && guideOf();
-  const durS = g ? cutLen(g) : s.frames / FPS;
+  const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
+  const durS = mdP ? mdP.len : g ? cutLen(g) : s.frames / FPS;
   const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio;
-  const pic = t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g ? '' : `<i></i>${secs(durS)}`}`;
+  const pic = t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
   const extra = (t.window && s.winOn) || s.sampler || s.steps !== '' || s.cfg !== '';
   const pill = (k, icn, html, cls = '') => `<button class="pill ${cls} ${sheetKey === k ? 'on' : ''}" data-sheet="${k}">${ic(icn, 's')}<span>${html}</span></button>`;
@@ -594,7 +616,6 @@ function renderComposerBar() {
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
     `<button class="tok plain" data-load="1" title="选一个以前生成的视频或图片（也可以直接拖到提示词框里），把当时的提示词、素材和全部参数读回来">${ic('folder', 's')}读取参数</button>` +
-    (tab === 'ref' ? `<button class="tok plain" data-shotmd="1" title="读取 Easy H3 节点用的分镜 md：每个 FEIHOU_SHOT 块显示在提示词框上面，可以逐块查看和修改；点「生成」后每块按自己的时间段和提示词排成一个任务。带 @continue 的块会打开长视频分窗口">${ic('doc', 's')}分镜 md</button>` : '') +
     (tab === 'ref' ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
       (s.autoFill ? `<button class="tok plain" data-fillv="1" title="看看这句话补齐后实际发给 tela 的提示词">预览</button>` : '') : '') +
     `<span class="grow"></span>${oneLiner() ? `<button class="tok plain warn" data-tpl="1" title="tela 文档：Ref2VA 用一句话提示词时，经常原样照抄参考视频，少步数 LoRA 下更明显；它要的是六段式">${ic('alert', 's')}一句话提示词可能换不掉人，换不掉就用六段式</button>` : ''}<span class="cnt num">${s.prompt.length} 字</span></div>` +
@@ -791,13 +812,12 @@ function bindComposer() {
     if (b.dataset.fill) { S().autoFill = !S().autoFill; save(); return renderComposerBar(); }
     if (b.dataset.fillv) return previewFill();
     if (b.dataset.load) return pickMeta();
-    if (b.dataset.shotmd) return pickShotMd();
   });
   // 把以前生成的文件拖到提示词区，读回当时的参数
   const comp = $('#composer');
   comp.addEventListener('dragover', e => { if ([...(e.dataTransfer.types || [])].includes('Files')) { e.preventDefault(); comp.classList.add('over'); } });
   comp.addEventListener('dragleave', e => { if (!comp.contains(e.relatedTarget)) comp.classList.remove('over'); });
-  comp.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; comp.classList.remove('over'); if (f) { e.preventDefault(); loadMeta(f); } });
+  comp.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; comp.classList.remove('over'); if (f) { e.preventDefault(); if (tab === 'ref' && isMdFile(f)) dropShotMd(f); else loadMeta(f); } });
 }
 function fillRequest() {
   const s = S(), refs = [];
@@ -2033,7 +2053,7 @@ const MD_NONE = ['none', 'no', 'off', '0', 'false', '-', '无', '空', '不送',
 const MD_SEG = { 不分段: 'whole', 整段: 'whole', 关闭: 'whole', 关: 'whole', whole: 'whole', off: 'whole', 帧窗口: 'chain', 接续: 'chain', chain: 'chain', 上下文窗口: 'context', 上下文: 'context', context: 'context' };
 const MD_SOUND = { source: 'forced', 原声: 'forced', 原声音频: 'forced', generated: 'generate', 生成: 'generate', 生成音频: 'generate' };
 const mdBlur = v => { v = String(v || '').trim().toLowerCase().replace(/[档级]/g, ''); return ['自动', 'auto'].includes(v) ? 'auto' : /^[1-5]$/.test(v) ? v : ['', '0', '关', 'off', 'none', 'no', 'false', '不模糊', '无'].includes(v) ? '' : null; };
-const MD_SKIP = { relay: '@relay 接力', split: '@split 块内再分', transition: '@transition 叠化转场', blur_people: '@blur_people 模糊人物', aspect: '@aspect 画幅', audio: '@audio 音频分块', mode: '@mode 模式' };
+const MD_SKIP = { relay: '@relay 接力', split: '@split 块内再分', transition: '@transition 叠化转场', blur_people: '@blur_people 模糊人物', audio: '@audio 音频分块', mode: '@mode 模式' };
 function mdTime(t) {
   t = String(t || '').trim(); if (!t) return NaN;
   const p = t.split(/[:：]/).map(Number);
@@ -2054,7 +2074,8 @@ function parseShotMd(text) {
   // @segment context,window=192,overlap=39 / @分段 上下文窗口 窗口=260 重叠=34：窗口和重叠的帧数也读出来
   const segNum = v => { const o = {}; String(v || '').split(/[,，;；、\s]+/).forEach(x => { const m = /^(window|length|窗口|长度|overlap|重叠)\s*[=＝:：]\s*(\d+)/i.exec(x); if (m) o[/^(overlap|重叠)$/i.test(m[1]) ? 'ov' : 'win'] = +m[2]; });
     if (o.ov) o.ov = { 34: 39, 68: 73, 102: 107 }[o.ov] || o.ov; return o; };
-  const md = { hold: 'hold' in head ? Math.max(0, parseFloat(head.hold) || 0) : 0, seg: seg(head.segment), segNum: segNum(head.segment), blur: 'face_blur' in head ? mdBlur(head.face_blur) : null, blocks: [], errors: [], skipped: new Set() };
+  const md = { hold: 'hold' in head ? Math.max(0, parseFloat(head.hold) || 0) : 0, seg: seg(head.segment), segNum: segNum(head.segment), blur: 'face_blur' in head ? mdBlur(head.face_blur) : null,
+    aspect: (m => m && +m[1] > 0 && +m[2] > 0 ? `${+m[1]}:${+m[2]}` : '')(/^(\d+)\s*[:：xX×\/]\s*(\d+)$/.exec((head.aspect || '').trim())), blocks: [], errors: [], skipped: new Set() };
   Object.keys(head).forEach(k => { if (MD_SKIP[k] && !(k === 'mode')) md.skipped.add(MD_SKIP[k]); });
   for (const b of raw) {
     const d = {}; let start = 0;
@@ -2120,14 +2141,16 @@ function loadShotMd(name, text) {
   if (!md.blocks.length) return toast(md.errors[0] || '这个文件里没有找到分镜块（===== FEIHOU_SHOT 1 ===== 这样的分隔行）', 'err', 6000);
   const st = ST.ref;
   if (MDM) st.prompt = MDM.own;
-  MDM = { name, md, cur: 0, on: md.blocks.map(() => true), own: st.prompt, merge: md.blocks.length > 1 };
+  if (MDM) st.ratio = MDM.ownRatio;
+  MDM = { name, md, cur: 0, on: md.blocks.map(() => true), own: st.prompt, ownRatio: st.ratio, merge: md.blocks.length > 1 };
   st.prompt = md.blocks[0].prompt;
-  if (tab !== 'ref') switchTab('ref'); else renderComposer();
+  if (md.aspect) st.ratio = md.aspect;          // md 页头的 @aspect：画幅跟着 md 走（退出时恢复）
+  if (tab !== 'ref') switchTab('ref'); else { renderComposer(); renderInspector(); renderAssets(); }
   toast(`已读取 ${md.blocks.length} 个分镜块，检查后点「生成」开始`, 'info', 4200);
 }
 function mdKeep() { if (MDM && tab === 'ref') MDM.md.blocks[MDM.cur].prompt = S().prompt; }
 function mdSelect(i) { mdKeep(); MDM.cur = i; ST.ref.prompt = MDM.md.blocks[i].prompt; renderComposer(); }
-function mdExit() { ST.ref.prompt = MDM.own; MDM = null; save(); renderComposer(); }
+function mdExit() { ST.ref.prompt = MDM.own; ST.ref.ratio = MDM.ownRatio; MDM = null; save(); renderComposer(); renderInspector(); renderAssets(); }
 function renderMdStrip() {
   const el = $('#mdStrip'); if (!el) return;
   const show = !!MDM && tab === 'ref';
@@ -2147,7 +2170,7 @@ function renderMdStrip() {
       <b>${b.n}</b>${stt ? `<em class="mds-s">${{ run: '生成中', wait: '排队中', done: '已完成', fail: '没跑成' }[stt]}</em>` : ''}<span class="num">${tm(b.start)}–${tm(b.end)} · ${p.len.toFixed(1)} 秒 · ${p.frames} 帧</span>${tags.map(t => `<i>${esc(t)}</i>`).join('')}</div>`; };
   const cur = plans[MDM.cur];
   el.innerHTML = `<div class="mds-h">${ic('doc', 's')}<b>分镜 md</b><span class="mds-n" title="${esc(MDM.name)}">${esc(MDM.name)}</span>
-      <span class="mds-t">点「生成」后按顺序跑勾选的 ${n} 块，其余参数用页面设置</span><span class="grow"></span>
+      <span class="mds-t">点「生成」后按顺序跑勾选的 ${n} 块${md.aspect ? ` · 画幅 ${md.aspect}（来自 md）` : ''}，其余参数用页面设置</span><span class="grow"></span>
       <label class="mds-m" title="全部跑完后，把各块按顺序接成一个视频"><input type="checkbox" id="mdMerge" ${MDM.merge ? 'checked' : ''}>跑完合并</label>
       <button class="link" data-mdx="1" title="退出分镜 md，提示词框恢复成读取之前的内容">退出</button></div>
     <div class="mds-l">${plans.map(chip).join('')}</div>
