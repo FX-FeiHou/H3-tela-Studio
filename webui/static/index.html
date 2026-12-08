@@ -6,10 +6,15 @@
 <title>小肥猴 H3-tela Studio</title>
 <script>
   (function () {
-    if ((localStorage.getItem('h3tela_theme') || 'dark') === 'dark') document.documentElement.classList.add('theme-dark');
+    // ?embed=canvas：嵌在花果山画布的「tela Studio」栏目里，深浅色跟画布走（不写进本机设置）
+    var q = new URLSearchParams(location.search), embed = q.get('embed') === 'canvas';
+    var theme = embed ? (q.get('theme') || 'dark') : (localStorage.getItem('h3tela_theme') || 'dark');
+    if (theme === 'dark') document.documentElement.classList.add('theme-dark');
+    if (embed) document.documentElement.classList.add('embed-canvas');
   })();
 </script>
 <link rel="stylesheet" href="/static/style.css">
+<script>if (document.documentElement.classList.contains('embed-canvas')) document.write('<link rel="stylesheet" href="/static/embed-canvas.css">');</script>
 </head>
 <body>
 <div class="app">

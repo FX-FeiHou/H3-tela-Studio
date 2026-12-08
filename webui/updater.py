@@ -402,16 +402,18 @@ class Updater:
                 launcher = int(os.environ.get("TELA_STUDIO_LAUNCHER_PID") or 0)
             except ValueError:
                 launcher = 0
+            # 1.5.0：由花果山画布启动的后台（TELA_STUDIO_HOST=canvas，没有启动器窗口）装完不重开独立窗口，画布会自己重新拉起后台
+            host = os.environ.get("TELA_STUDIO_HOST", "") if not launcher else ""
             job = UPD / "job.json"
             job.write_text(json.dumps({"root": str(HOME), "package": self.package, "expectedVersion": installed(),
-                                       "launcherPid": launcher, "serverPid": server_pid, "restart": True}, ensure_ascii=False), encoding="utf-8")
+                                       "launcherPid": launcher, "serverPid": server_pid, "restart": not host}, ensure_ascii=False), encoding="utf-8")
             cmd = [str(worker), "--install", str(job)]
             # 0x01000000 = 脱离启动器的作业对象：启动器关了，安装器还得活着
             try:
                 subprocess.Popen(cmd, cwd=str(work), creationflags=0x01000000 | 0x00000008, close_fds=True)
             except OSError:
                 subprocess.Popen(cmd, cwd=str(work), creationflags=0x00000008, close_fds=True)
-            self.state, self.message = "installing", "正在安装更新，装好后会自动重新打开…"
+            self.state, self.message = "installing", ("正在安装更新，装好后画布会自动重新连上…" if host else "正在安装更新，装好后会自动重新打开…")
             return launcher
 
 

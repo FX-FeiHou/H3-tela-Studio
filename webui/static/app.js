@@ -112,15 +112,15 @@ const TABS = {
     ],
     ckpt: /ref2va_pruned_int8/i, rec: /ref2va/i,
     presets: [
+      { id: 'turbo8', name: '加速 LoRA', desc: '加一个加速 LoRA 少步数出片。默认 ref2v turbo 8 步；打开右上角的 pika 开关，就换成 pika flex LoRA 和它的 6 步 sigma。CFG 1.5：CFG 1 时人物替换容易照抄原片，代价是采样时间约翻倍。', sampler: 'euler', cfg: 1.5, knots: K8, loras: [TURBO_REF], pika: true },
       { id: 'default', name: 'tela 默认', desc: '不加预设 LoRA，步数和采样器由 tela 决定，CFG 1.5。', cfg: 1.5 },
       { id: 'std25', name: '标准 25 步', desc: 'Euler 25 步，不加速，CFG 1.5。质量稳，速度慢。', sampler: 'euler', cfg: 1.5, knots: K25 },
-      { id: 'turbo8', name: '加速 LoRA', desc: '加一个加速 LoRA 少步数出片。默认 ref2v turbo 8 步；打开右上角的 pika 开关，就换成 pika flex LoRA 和它的 6 步 sigma。CFG 1.5：CFG 1 时人物替换容易照抄原片，代价是采样时间约翻倍。', sampler: 'euler', cfg: 1.5, knots: K8, loras: [TURBO_REF], pika: true },
     ],
     ratioAuto: '0.92mp', ratioAutoName: '跟随', audio: [['forced', '原片声音'], ['generate', '生成'], ['none', '无声']], window: true, durationWhenNoGuide: true,
     ph: '描述要做什么。例：把 <Video 1> 里的人换成 <Picture 1> 里的人，保留原视频的动作、表情、镜头运动和光线，真实画质。',
     templates: [
-      ['人物替换 · 六段式（推荐）', "subject_definitions:\n<Subject 1> 是 <Picture 1> 中的目标人物：脸、五官、［发型］、身材比例、［上衣］、［下装］和［配饰］全部按 <Picture 1>。\n<Subject 2> 是 <Video 1> 中那个［原人物的一句外观］完整的身体动作和面部表演，由 <Subject 1> 完成。\n<Audio 1> 是 <Video 1> 的同步原声。\n\nsummary:\n[video editing + audio reuse] 把 <Video 1> 里［在哪、做什么］的［原人物］换成 <Subject 1>，动作和表情跟随原片，人物和画面一样是［一句环境色］，场景和镜头保留原片。\n\nretention_analysis:\n<Subject 1>: fully_preserved - 长相、脸型、发型、身材、服装和配饰全部来自 <Picture 1>，整体色调和受光融入 <Video 1>。\n<Video 1>: weak_reference - 场景、其他人物、道具、光线、色调、机位、景别、运镜和节奏。\n<Subject 2>: attribute_transfer - 原片的动作、姿势、表情、视线和嘴型由 <Subject 1> 完成。\n<Audio 1>: partially_copy - 原片的声音。\n\ndetailed_description:\n[Shot 1] 从这个镜头的第一帧起，<Video 1> 里［位置 + 外观］的那个人就是 <Subject 1>，从头到脚都是 <Picture 1> 里的样子。原人物的［发型、上衣、下装、配饰］，换成人物的［发型、上衣、下装、配饰］。人物手里拿的东西照原片。\n动作跟随原片：［一两句动作，按顺序］。表情、眉眼、眨眼、视线和嘴型逐刻跟随原片，嘴型配合 <Audio 1>，转头和换角度时保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。\n［环境色：画面整体是什么颜色，人物的皮肤、头发和每件衣服在这种光下是什么颜色］\n服装的款式和本来的颜色按 <Picture 1>，跟周围画面融成一体，像是在原片现场一起拍下来的。场景、光线、景别和运镜保留原片。真实画质，皮肤有自然纹理。\n\noverall_soundscape:\n<Audio 1> 的原声。\n\nnon_diegetic_music:\n<Audio 1> 里的配乐，保持原片的时间。"],
-      ['人物替换 · 一句话', '把 <Video 1> 里的人换成 <Picture 1> 里的人，保留原视频的动作、表情、镜头运动和光线，真实画质，皮肤有自然纹理。'],
+      ['人物替换 · 自动扩写', '把 <Video 1> 里的人换成 <Picture 1> 里的人，保留原视频的动作、表情、镜头运动和光线，真实画质，皮肤有自然纹理。'],
+      ['人物替换 · 六段式手动填写', "subject_definitions:\n<Subject 1> 是 <Picture 1> 中的目标人物：脸、五官、［发型］、身材比例、［上衣］、［下装］和［配饰］全部按 <Picture 1>。\n<Subject 2> 是 <Video 1> 中那个［原人物的一句外观］完整的身体动作和面部表演，由 <Subject 1> 完成。\n<Audio 1> 是 <Video 1> 的同步原声。\n\nsummary:\n[video editing + audio reuse] 把 <Video 1> 里［在哪、做什么］的［原人物］换成 <Subject 1>，动作和表情跟随原片，人物和画面一样是［一句环境色］，场景和镜头保留原片。\n\nretention_analysis:\n<Subject 1>: fully_preserved - 长相、脸型、发型、身材、服装和配饰全部来自 <Picture 1>，整体色调和受光融入 <Video 1>。\n<Video 1>: weak_reference - 场景、其他人物、道具、光线、色调、机位、景别、运镜和节奏。\n<Subject 2>: attribute_transfer - 原片的动作、姿势、表情、视线和嘴型由 <Subject 1> 完成。\n<Audio 1>: partially_copy - 原片的声音。\n\ndetailed_description:\n[Shot 1] 从这个镜头的第一帧起，<Video 1> 里［位置 + 外观］的那个人就是 <Subject 1>，从头到脚都是 <Picture 1> 里的样子。原人物的［发型、上衣、下装、配饰］，换成人物的［发型、上衣、下装、配饰］。人物手里拿的东西照原片。\n动作跟随原片：［一两句动作，按顺序］。表情、眉眼、眨眼、视线和嘴型逐刻跟随原片，嘴型配合 <Audio 1>，转头和换角度时保持 <Subject 1> 的脸型。头发和衣服随动作自然摆动。\n［环境色：画面整体是什么颜色，人物的皮肤、头发和每件衣服在这种光下是什么颜色］\n服装的款式和本来的颜色按 <Picture 1>，跟周围画面融成一体，像是在原片现场一起拍下来的。场景、光线、景别和运镜保留原片。真实画质，皮肤有自然纹理。\n\noverall_soundscape:\n<Audio 1> 的原声。\n\nnon_diegetic_music:\n<Audio 1> 里的配乐，保持原片的时间。"],
       ['动作迁移', '<Picture 1> 里的人在［场景］中，完整做出 <Video 1> 里的动作，镜头跟随人物，表情自然变化，真实画质。'],
       ['多图参考', '<Picture 1> 是人物全身，<Picture 2> 是脸部特写。把 <Video 1> 里的人换成这个人，五官以 <Picture 2> 为准，保留动作和光线。'],
     ],
@@ -195,6 +195,7 @@ const DEF = tab => {
     ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), tier: 4, side: 736, frames: 73,
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
+    ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
   };
 };
 
@@ -222,6 +223,8 @@ function loadState() {
     if (s.pika === undefined) s.pika = /pika_h3_flex/i.test((s.plora || {})['turbo8:0'] || '');
     ST[t] = s;
   }
+  // 人物替换页的默认采样改成「加速 LoRA + pika」：老存档只改这一次，之后用户自己选的照旧记着
+  if (!localStorage.getItem('h3tela_def_pika')) { localStorage.setItem('h3tela_def_pika', '1'); if (ST.ref && saved.ref) setPika(true, 'ref'); }
   try { sel = JSON.parse(localStorage.getItem('h3tela_sel') || '{}'); } catch (e) { }
 }
 let _sv;
@@ -349,7 +352,7 @@ function renderAssets() {
       ${sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(sl.tip)}</div>` : ''}</div>`;
   }).join('') + (tab === 'ref' ? `<div class="slot"><div class="slot-head"><span class="name">分镜 md</span><span class="opt">可选</span></div>
       ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
-          <button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
+          <button class="mini-x" data-mdre="1" title="重新读取：md 文件在外面改过之后点一下">${ic('redo', 's')}</button><button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
         : `<div class="drop" data-mdzone="1" data-mdpick="1" style="min-height:72px;flex-direction:row;gap:10px"><div class="big">${ic('doc')}</div><div><b>拖入或点击选择分镜 md</b><br><small>Easy H3 节点用的分镜文件</small></div></div>`}
       <div class="tip">可选。按 md 里每个分镜块的时间段和提示词逐块生成，点「生成」才开始。</div></div>` : '');
   // 参考视频在中间上传：这里只负责把上传进度同步过去
@@ -505,13 +508,19 @@ function addItem(t, slot, r, at = null) {
 }
 
 const isMdFile = f => f && /\.(md|markdown|txt)$/i.test(f.name || '');
-async function dropShotMd(f) { try { loadShotMd(f.name, await f.text()); } catch (e) { toast('读取失败：' + e.message, 'err'); } }
+async function dropShotMd(f, hp) {
+  let handle = null; try { handle = hp ? await hp : null; } catch (e) {}
+  try { loadShotMd(f.name, await f.text(), handle && handle.kind === 'file' ? { handle } : { file: f }); } catch (e) { toast('读取失败：' + e.message, 'err'); }
+}
+// 拖进来的文件的句柄要在 drop 事件里当场取（之后就取不到了）
+const dropHandle = (e, f) => { try { const it = [...e.dataTransfer.items].find(i => i.kind === 'file' && i.getAsFile() && i.getAsFile().name === f.name); return it && it.getAsFileSystemHandle ? it.getAsFileSystemHandle() : null; } catch (x) { return null; } };
 let _dragTh = null;
 function bindAssets() {
   {
     const box = $('#assets'), zone = e => e.target.closest('[data-mdzone]');
     box.addEventListener('click', e => {
       if (e.target.closest('[data-mdout]')) { e.stopPropagation(); return mdExit(); }
+      if (e.target.closest('[data-mdre]')) { e.stopPropagation(); return reloadShotMd(); }
       if (e.target.closest('[data-mdpick]')) { e.stopPropagation(); return pickShotMd(); }
     });
     box.addEventListener('dragover', e => { const z = zone(e); if (!z || _dragTh) return; e.preventDefault(); z.classList.add('over'); });
@@ -520,7 +529,7 @@ function bindAssets() {
       const z = zone(e); if (!z) return;
       e.preventDefault(); z.classList.remove('over');
       const f = [...e.dataTransfer.files].find(isMdFile);
-      if (f) dropShotMd(f); else toast('这里只能放分镜 md 文件（.md / .txt）', 'err');
+      if (f) dropShotMd(f, dropHandle(e, f)); else toast('这里只能放分镜 md 文件（.md / .txt）', 'err');
     });
   }
   for (const box of [$('#assets'), $('#stage')]) {
@@ -817,7 +826,7 @@ function bindComposer() {
   const comp = $('#composer');
   comp.addEventListener('dragover', e => { if ([...(e.dataTransfer.types || [])].includes('Files')) { e.preventDefault(); comp.classList.add('over'); } });
   comp.addEventListener('dragleave', e => { if (!comp.contains(e.relatedTarget)) comp.classList.remove('over'); });
-  comp.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; comp.classList.remove('over'); if (f) { e.preventDefault(); if (tab === 'ref' && isMdFile(f)) dropShotMd(f); else loadMeta(f); } });
+  comp.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; comp.classList.remove('over'); if (f) { e.preventDefault(); if (tab === 'ref' && isMdFile(f)) dropShotMd(f, dropHandle(e, f)); else loadMeta(f); } });
 }
 function fillRequest() {
   const s = S(), refs = [];
@@ -964,7 +973,7 @@ function renderInspector() {
       <button class="sq" id="dice" title="换一个种子">${ic('dice')}</button>
       <button class="sq ${s.seedLock ? 'on' : ''}" id="lock" title="${s.seedLock ? '已固定，点一下改成每次随机' : '每次随机，点一下固定'}">${ic(s.seedLock ? 'lock' : 'unlock')}</button></div></div>`;
   if (T.audio) h += `<div class="f"><div class="lb">声音</div><div class="seg">${T.audio.map(([v, n]) => `<button data-audio="${v}" class="${s.audio === v ? 'on' : ''}">${n}</button>`).join('')}</div>
-    ${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}</div>`;
+    ${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && !guideOf() && !s.assets.audio.length ? `<div class="hint">现在没有参考视频，没有原片声音可用，生成时会自动按“生成”来。</div>` : ''}</div>`;
   if (tab === 'ref') h += `<div class="f"><div class="lb">原片脸部模糊<button class="link" id="blurPv" style="margin-left:auto" title="看看参考视频选中的这一段模糊后的样子，以及哪些时间段没找到脸">预览</button></div>
     <div class="seg">${[['', '关'], ['auto', '自动'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5']].map(([v, n]) => `<button data-fblur="${v}" class="${(s.faceBlur || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="hint">人物替换时脸不像人物图、总带着原片的长相，就打开。生成前先把参考视频里的脸模糊掉，动作和表情还在。数字越大越糊，“自动”按脸的大小定。</div></div>`;
@@ -1083,8 +1092,10 @@ async function pickCkpt(anchor) {
   await refreshModels(true);
   const re = TABS[tab].rec || TABS[tab].ckpt;
   const items = CFG.checkpoints.map(c => ({ value: c.path, title: shortName(c.name), sub: `${c.gb} GB · ${c.rel}`, bad: !!c.bad }))
-    .sort((a, b) => a.title.localeCompare(b.title, 'en', { sensitivity: 'base', numeric: true }));
-  popover(anchor, { items, value: ckptOf(), placeholder: '搜索主模型', note: '<b>仅支持剪枝版（pruned）模型</b>未剪枝的会标出来，tela 加载不了', onPick: v => { S().ckpt = v; save(); renderInspector(); } });
+    .sort((a, b) => (a.bad - b.bad) || a.title.localeCompare(b.title, 'en', { sensitivity: 'base', numeric: true }));
+  const nb = items.filter(i => i.bad).length;
+  items.forEach(i => i.group = i.bad ? `不支持 · ${nb} 个（未剪枝，tela 加载不了）` : `支持 · ${items.length - nb} 个`);
+  popover(anchor, { items, value: ckptOf(), placeholder: '搜索主模型', note: '<b>仅支持剪枝版（pruned）模型</b>未剪枝的排在下面一组，tela 加载不了', onPick: v => { S().ckpt = v; save(); renderInspector(); } });
 }
 async function pickLora(anchor, idx, pi) {
   await refreshModels(true);
@@ -1223,7 +1234,7 @@ function resultPlaceholder(h, guide) {
   return `<div class="pane rpane"><div class="pane-label res"><i></i>结果</div><div class="ghost gfill">${inner}</div></div>`;
 }
 const emptyHtml = (t, p) => `<div class="empty">${ART}<h3>${t}</h3><p>${p}</p></div>`;
-const errHtml = h => `<div class="empty err">${ART}<h3>${h.status === 'cancelled' ? '这条任务已取消' : '这条任务失败了'}</h3><p>${esc(h.error || '')}</p></div>`;
+const errHtml = h => `<div class="empty err">${ART}<h3>${h.status === 'cancelled' ? '这条任务已取消' : '这条任务失败了'}</h3><p>${esc(h.error || '')}</p>${h.error_raw ? `<p class="raw" title="tela 的原始报错，反馈问题时把这一行发给作者">原文：${esc(h.error_raw.slice(0, 400))}</p>` : ''}</div>`;
 function introHtml() {
   const [t, p, steps] = INTRO[tab];
   return `<div class="intro"><h3>${t}</h3><p>${p}</p><ol>${steps.map((x, i) => `<li><span>${i + 1}</span>${x}</li>`).join('')}</ol></div>`;
@@ -1369,7 +1380,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   if (!T.image) req.frames = o ? (g ? trimFrames(g) : framesFor(o.len)) : refFrames();
   if (o && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
   if (T.audio) req.audio = (o && o.audio) || s.audio;
-  if (o && !g && req.audio === 'forced') req.audio = 'generate';          // 这一块不送参考视频，没有原声可用
+  if (!g && req.audio === 'forced' && (o || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
   if (T.window && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
   const sampler = s.sampler || pr.sampler; if (sampler) req.sampler = sampler;
   const cfg = s.cfg !== '' ? s.cfg : pr.cfg; if (cfg !== undefined && cfg !== '') req.cfg = +cfg;
@@ -1461,10 +1472,11 @@ function renderStatus() {
     else eta = '第一次跑这种设置，暂无预估';
     const idx = STEPS.indexOf(stage);
     run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
-      <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX">取消</button></div>
+      <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${(STATUS.queue || []).length ? `<button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${(STATUS.queue || []).length + 1}</button>` : ''}</div>
       <div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct || 30}%"></i></div>
       <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
     $('#runX').onclick = () => cancelJob(cur.id);
+    if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
   } else run.classList.add('hidden');
 
   const curId = cur ? cur.id : null;
@@ -1478,7 +1490,8 @@ function renderStatus() {
         if (h.tab === tab) renderStage();
         toast(`${TABS[h.tab].short}完成 · 用时 ${mmss(h.finished_at - h.started_at)}`);
         notifyDone(true, `${TABS[h.tab].name}完成`, `用时 ${mmss(h.finished_at - h.started_at)} · ${(h.request.prompt || '').slice(0, 40)}`, h.poster);
-      } else if (h.status === 'failed') { sel[h.tab] = h.id; if (h.tab === tab) renderStage(); toast('任务失败：' + (h.error || ''), 'err', 6000); notifyDone(false, `${TABS[h.tab].name}失败`, (h.error || '').slice(0, 80)); }
+      } else if (h.status === 'failed') { sel[h.tab] = h.id; if (h.tab === tab) renderStage(); toast('任务失败：' + (h.error || ''), 'err', 6000);
+        if ((h.error || '').includes('自选文本编码器')) modelBox('自选的文本编码器加载不了', h.error, '到 设置 → 文本编码器 换回默认，或者换一个标着 ✓ 的。'); notifyDone(false, `${TABS[h.tab].name}失败`, (h.error || '').slice(0, 80)); }
     });
   }
   renderDock();
@@ -1489,6 +1502,11 @@ function renderStatus() {
 async function poll() {
   try { STATUS = await api('/api/status'); renderStatus(); }
   catch (e) { $('#sDot').className = 'dot error'; $('#sTxt').textContent = '连不上后台，确认 H3-tela Studio 还开着'; }
+}
+async function cancelAll() {
+  const q = (STATUS.queue || []).length;
+  if (q && !(await askBox('停止全部任务？', { sub: `正在跑的 1 条会取消，排队的 ${q} 条会撤掉。已经出好的成片不受影响。`, ok: '全部停止', cancel: '不停', danger: true }))) return;
+  const r = await api('/api/jobs/cancel_all', {}); toast(r.ok ? `已全部停止${r.queued ? '，撤掉了排队的 ' + r.queued + ' 条' : ''}` : (r.error || '停止失败'), r.ok ? 'info' : 'err'); poll();
 }
 async function cancelJob(id) { const r = await api('/api/jobs/cancel', { id }); toast(r.ok ? '已取消' : r.error, r.ok ? 'info' : 'err'); poll(); }
 
@@ -1683,7 +1701,7 @@ function histTip(h, card) {
       h.tab === 'ref' ? ['提示词补齐', h.prompt_sent ? '已自动补齐成六段式' : '没有补齐，原样发送'] : null,
     ].filter(x => x && x[1] !== undefined && x[1] !== '');
     tip.innerHTML = `<p class="ht-p">${esc(((h.request || {}).prompt || '').slice(0, 220))}</p>`
-      + (h.error ? `<p class="ht-e">${esc(h.error.slice(0, 260))}</p>` : '')
+      + (h.error ? `<p class="ht-e">${esc(h.error.slice(0, 260))}</p>` : '') + (h.error_raw ? `<p class="ht-raw">${esc(h.error_raw.slice(0, 200))}</p>` : '')
       + `<dl>${rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(String(v))}</dd>`).join('')}</dl>`
       + `<p class="ht-f">${done ? '点一下放大播放 · ' : ''}右键更多操作</p>`;
     tip.classList.remove('hidden');
@@ -1706,28 +1724,74 @@ function openText(title, text) { openDrawer(title, `<pre>${esc(text)}</pre>`); }
 let libKind = 'all', libTarget = null;
 async function openLib(target) {
   libTarget = target || null;
-  const r = await api('/api/inputs'); const items = r.items || [];
+  const r = await api('/api/inputs'); let items = r.items || [], binN = r.trash || 0;
   const sl = libTarget && TABS[tab].slots.find(x => x.key === libTarget);
   if (sl) libKind = sl.kind;
-  const draw = () => {
-    const list = items.filter(x => libKind === 'all' || x.kind === libKind);
-    $('#dwBody').innerHTML = `<div class="seg" style="margin-bottom:14px">${[['all', '全部'], ['image', '图片'], ['video', '视频'], ['audio', '音频']].map(([k, n]) => `<button data-k="${k}" class="${libKind === k ? 'on' : ''}">${n}</button>`).join('')}</div>
-      ${sl ? `<div class="hint" style="margin:-6px 0 12px">点一下放进「${sl.label}」</div>` : `<div class="hint" style="margin:-6px 0 12px">点一下放进当前页对应的素材位置</div>`}
-      ${list.length ? `<div class="lib-grid">${list.map((x, i) => x.kind === 'audio'
-        ? `<div class="lib-it au" data-i="${items.indexOf(x)}">${ic('music', 'l')}<span style="font-size:11px;text-align:center">${esc(x.name)}</span><button class="del" data-del="${items.indexOf(x)}">${ic('trash', 's')}</button></div>`
-        : `<div class="lib-it" data-i="${items.indexOf(x)}"><img src="${fileUrl(x.poster || x.path)}" loading="lazy"><span class="kd">${ic(x.kind === 'video' ? 'video' : 'image', 's')}${x.kind === 'video' && x.meta && x.meta.duration ? x.meta.duration.toFixed(1) + 's' : ''}</span>
-            <div class="cap">${esc(x.name)}</div><button class="del" data-del="${items.indexOf(x)}" title="移到回收站">${ic('trash', 's')}</button></div>`).join('')}</div>`
-        : `<div class="lib-empty">${ic('layers', 'l')}<br>还没有${libKind === 'all' ? '' : { image: '图片', video: '视频', audio: '音频' }[libKind]}素材</div>`}`;
+  let bin = null;                                    // 回收站里的素材；null = 现在看的是素材库
+  let pick = null;                                   // 勾选模式下选中的路径；null = 平常的点选模式（回收站里一直是勾选模式）
+  const cur = () => bin || items;
+  const shown = () => cur().filter(x => libKind === 'all' || x.kind === libKind);
+  const drop = paths => { const L = cur(); for (let i = L.length - 1; i >= 0; i--) if (paths.includes(L[i].path)) L.splice(i, 1); pick = pick && new Set(); };
+  // 清理 = 挪进工作台自己的回收站，素材库不再显示，文件还在，所以不用确认
+  const clear = async paths => {
+    if (!paths.length) return;
+    const x = await api('/api/inputs/clear', { paths }).catch(() => null);
+    if (!x || !x.ok) return toast('清理失败', 'err');
+    drop(paths); binN += paths.length; draw(); toast(`已清理 ${paths.length} 个素材，在回收站里可以还原`);
   };
-  openDrawer('素材库', '', `<button class="link" id="libDir">${ic('folder', 's')}打开文件夹</button>`);
+  const restore = async paths => {
+    const x = await api('/api/inputs/restore', { paths }).catch(() => null);
+    if (!x || !x.ok) return toast('还原失败', 'err');
+    drop(paths); binN = bin.length; items = (await api('/api/inputs')).items || items; draw(); toast(`已还原 ${x.restored ?? paths.length} 个素材`);
+  };
+  const purge = async paths => {
+    if (!(await askBox(`彻底删除这 ${paths.length} 个素材？`, { sub: '文件会真的删掉，找不回来。你电脑上的原文件不受影响。', ok: '彻底删除', cancel: '不删', danger: true }))) return;
+    const x = await api('/api/inputs/purge', { paths }).catch(() => null);
+    if (!x || !x.ok) return toast('删除失败', 'err');
+    drop(paths); binN = bin.length; draw(); toast(`已彻底删除 ${x.deleted ?? paths.length} 个`);
+  };
+  const openBin = async () => { bin = (await api('/api/inputs/trash')).items || []; binN = bin.length; pick = new Set(); draw(); };
+  const draw = () => {
+    const list = shown(), tools = $('#dwTools');
+    $('#dwTitle').textContent = bin ? '素材回收站' : '素材库';
+    if (tools) {
+      tools.innerHTML = bin ? `<button class="link" id="libBack">${ic('layers', 's')}返回素材库</button>`
+        : `<button class="link" id="libClean">${pick ? '完成' : ic('x', 's') + '清理素材'}</button><button class="link" id="libBin" title="清理掉的素材在这里，可以还原，也可以彻底删除">${ic('trash', 's')}回收站${binN ? ' · ' + binN : ''}</button><button class="link" id="libDir">${ic('folder', 's')}打开文件夹</button>`;
+      if (bin) $('#libBack').onclick = () => { bin = null; pick = null; draw(); };
+      else { $('#libClean').onclick = () => { pick = pick ? null : new Set(); draw(); }; $('#libBin').onclick = openBin; $('#libDir').onclick = () => api('/api/open_dir', { dir: 'inputs' }); }
+    }
+    const tile = x => { const i = cur().indexOf(x), on = pick && pick.has(x.path);
+      const btn = pick ? `<span class="pk">${on ? ic('check', 's') : ''}</span>` : `<button class="del" data-del="${i}" title="清理这个素材（挪进回收站）">${ic('x', 's')}</button>`;
+      return x.kind === 'audio' || (!x.poster && x.kind !== 'image')
+        ? `<div class="lib-it au ${on ? 'sel' : ''}" data-i="${i}">${ic(x.kind === 'video' ? 'video' : 'music', 'l')}<span style="font-size:11px;text-align:center">${esc(x.name)}</span>${btn}</div>`
+        : `<div class="lib-it ${on ? 'sel' : ''}" data-i="${i}"><img src="${fileUrl(x.poster || x.path)}" loading="lazy"><span class="kd">${ic(x.kind === 'video' ? 'video' : 'image', 's')}${x.kind === 'video' && x.meta && x.meta.duration ? x.meta.duration.toFixed(1) + 's' : ''}</span>
+            <div class="cap">${esc(x.name)}</div>${btn}</div>`; };
+    const n = pick ? pick.size : 0, dis = n ? '' : 'disabled';
+    $('#dwBody').innerHTML = `<div class="seg" style="margin-bottom:14px">${[['all', '全部'], ['image', '图片'], ['video', '视频'], ['audio', '音频']].map(([k, n]) => `<button data-k="${k}" class="${libKind === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+      ${pick ? `<div class="lib-bar"><span>点素材勾选 · 已选 ${n} 个</span><span class="grow"></span><button class="link" data-lpk="all">全选</button><button class="link" data-lpk="inv">反选</button>${
+          bin ? `<button class="gbtn" data-lpk="back" ${dis}>还原</button><button class="gbtn danger" data-lpk="purge" ${dis}>彻底删除</button>` : `<button class="gbtn" data-lpk="go" ${dis}>清理选中的</button>`}</div>
+        <div class="hint" style="margin:-4px 0 12px">${bin ? '这里是清理掉的素材，素材库里不再显示。还原会放回素材库；彻底删除才是真的删掉文件，找不回来。' : '清理是把素材挪进工作台自己的回收站，素材库里不再显示，文件还在，随时可以还原。你电脑上的原文件不会动。'}</div>`
+      : `<div class="hint" style="margin:-6px 0 12px">${sl ? `点一下放进「${sl.label}」` : '点一下放进当前页对应的素材位置'} · 这里是上传过的素材</div>`}
+      ${list.length ? `<div class="lib-grid">${list.map(tile).join('')}</div>`
+        : `<div class="lib-empty">${ic(bin ? 'trash' : 'layers', 'l')}<br>${bin ? '回收站是空的' : '还没有' + (libKind === 'all' ? '' : { image: '图片', video: '视频', audio: '音频' }[libKind]) + '素材'}</div>`}`;
+  };
+  openDrawer('素材库', '', '');
   draw();
-  $('#libDir').onclick = () => api('/api/open_dir', { dir: 'inputs' });
   $('#dwBody').onclick = async e => {
     const k = e.target.closest('[data-k]'); if (k) { libKind = k.dataset.k; draw(); return; }
+    const pk = e.target.closest('[data-lpk]');
+    if (pk && pick) {
+      const list = shown().map(x => x.path), a = pk.dataset.lpk;
+      if (a === 'go') return clear([...pick]);
+      if (a === 'back') return restore([...pick]);
+      if (a === 'purge') return purge([...pick]);
+      pick = new Set(a === 'all' ? list : list.filter(q => !pick.has(q))); return draw();
+    }
     const d = e.target.closest('[data-del]');
-    if (d) { e.stopPropagation(); const x = items[+d.dataset.del]; if (!(await askBox('把这个素材移到回收站？', { sub: x.name, ok: '移到回收站', danger: true }))) return; await api('/api/inputs/delete', { path: x.path }); items.splice(+d.dataset.del, 1); draw(); return; }
+    if (d) { e.stopPropagation(); return clear([items[+d.dataset.del].path]); }
     const it = e.target.closest('[data-i]'); if (!it) return;
-    const x = items[+it.dataset.i];
+    const x = cur()[+it.dataset.i];
+    if (pick) { pick.has(x.path) ? pick.delete(x.path) : pick.add(x.path); return draw(); }
     const slot = (sl && sl.kind === x.kind) ? sl : TABS[tab].slots.find(s => s.kind === x.kind && (s.multi || !S().assets[s.key].length)) || TABS[tab].slots.find(s => s.kind === x.kind);
     if (!slot) return toast('当前页没有放这种素材的位置', 'err');
     addItem(tab, slot.key, x); closeDrawer(); renderAll(); toast(`已放进「${slot.label}」`);
@@ -1830,6 +1894,19 @@ async function openSettings() {
       <div class="ctl"><div class="seg" id="s_pre">${[['auto', '自动'], ['on', '开'], ['off', '关']].map(([v, n]) => `<button data-v="${v}" class="${s.preload_codecs === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>Spark 加速</b><span>tela 的稀疏注意力：除开头 2 步外只算最相关的 20% 注意力。开着快，关掉画质更接近 ComfyUI，但明显变慢，长视频更慢</span></div>
       <div class="ctl"><div class="seg" id="s_spark">${[['on', '开（快）'], ['off', '关（画质优先）']].map(([v, n]) => `<button data-v="${v}" class="${(s.spark || 'on') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
+    <div class="set-col"><b>文本编码器</b><span>tela 只能加载 Qwen3-VL 32B 的 int8 版。这里列出 models\\text_encoders 里的文件，并按文件内容检测过：✓ 能用，？ 格式有差别、没验证过，✗ 用不了</span>
+      <select class="inp" id="s_te">${(() => { const L = r.text_encoders || [], cur = s.text_encoder || '';
+        return `<option value="">默认（${esc(r.te_default || '')}）</option>` + L.filter(x => !x.default).map(x => `<option value="${esc(x.name)}" ${cur === x.name ? 'selected' : ''}>${{ ok: '✓ ', maybe: '？ ', no: '✗ ' }[x.level] || ''}${esc(x.name)}${{ ok: '', maybe: '（没验证过）', no: '（用不了）' }[x.level] || ''}</option>`).join('')
+          + (cur && !L.some(x => x.name === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}（文件不在了）</option>` : ''); })()}</select></div>
+    <div class="hint" id="s_teNote"></div>
+    <div class="set-col"><b>视频 VAE 文件</b><span>默认自动扫描模型目录的 vae 文件夹。文件改过名、扫不出来时在这里手动选；按文件内容检测，不看文件名。fp16 的文件只用来读参考素材，出片仍然要 int8 版</span>
+      <select class="inp" id="s_vaeF">${(() => { const L = (r.vae && r.vae.files) || [], cur = s.vae_file || '';
+        return `<option value="">自动扫描（默认）</option>` + L.map(x => `<option value="${esc(x.name)}" ${cur === x.name ? 'selected' : ''}>${x.level === 'no' ? '✗ ' : '✓ '}${esc(x.name)}${x.level === 'no' ? '（用不了）' : '（' + x.kind + '）'}</option>`).join('')
+          + (cur && !L.some(x => x.name === cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}（文件不在了）</option>` : ''); })()}</select></div>
+    <div class="set-row"><div class="t"><b>视频 VAE 编码</b><span>读参考视频、参考图用的精度。fp16 更准，但要有 minimax_h3_video_vae_fp16 这个文件，也更占显存</span></div>
+      <div class="ctl"><div class="seg" id="s_vaeE">${[['auto', '默认'], ['int8', 'int8'], ['fp16', 'fp16']].map(([v, n]) => `<button data-v="${v}" data-miss="${v !== 'auto' && r.vae && !r.vae[v] ? 1 : ''}" class="${(s.vae_enc || 'auto') === v ? 'on' : ''}">${n}${v !== 'auto' && r.vae && !r.vae[v] ? ' ✗' : ''}</button>`).join('')}</div></div></div>
+    <div class="set-row"><div class="t"><b>视频 VAE 解码</b><span>出片用的精度。int4 更省显存、画质略降，但 RTX 50 系显卡不支持（选了 tela 会启动失败）</span></div>
+      <div class="ctl"><div class="seg" id="s_vaeD">${[['auto', '默认'], ['int8', 'int8'], ['int4', 'int4']].map(([v, n]) => `<button data-v="${v}" data-nogpu="${v === 'int4' && r.vae && r.vae.int4 === false ? 1 : ''}" class="${(s.vae_dec || 'auto') === v ? 'on' : ''}">${n}${v === 'int4' && r.vae && r.vae.int4 === false ? ' ✗' : ''}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>成片码率</b><span>H.264 的 CRF，数字越小画质越好、文件越大。0 是无损，文件很大，有些播放器和剪辑软件打不开</span></div>
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-col"><b>额外启动参数</b><span>原样加在 tela serve 后面，例如 --cuda-graph auto</span><input class="inp" id="s_extra" value="${esc(s.extra_args)}" placeholder="可留空"></div>
@@ -1846,7 +1923,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: segPick('s_vram'), preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), notify: $('#s_notify').classList.contains('on') });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: segPick('s_vram'), preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), notify: $('#s_notify').classList.contains('on') });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
@@ -1856,7 +1933,34 @@ async function openSettings() {
       if ($('#s_state')) { $('#s_state').innerHTML = ic('check', 's') + '已保存'; $('#s_state').className = 'set-saved ok'; }
     } catch (e) { if ($('#s_state')) { $('#s_state').textContent = '没存上：' + e.message; $('#s_state').className = 'set-saved err'; } }
   };
-  $$('#s_vram button, #s_pre button, #s_spark button, #s_crf button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
+  // 文本编码器 / VAE：选之前先看检测结果。用不了的不让选，弹窗说明原因和去哪里下；没验证过的要确认
+  window._modelLinks = r.model_links || [];
+  const teOf = n => (r.text_encoders || []).find(x => x.name === n);
+  const teNote = () => { const t = teOf($('#s_te').value), el = $('#s_teNote'); if (!el) return;
+    el.className = 'hint' + (t && t.level !== 'ok' ? ' warn' : ''); el.textContent = t && t.why ? t.why : ''; };
+  if ($('#s_te')) {
+    let prev = $('#s_te').value; teNote();
+    $('#s_te').onchange = async () => {
+      const sel = $('#s_te'), t = teOf(sel.value);
+      if (t && t.level === 'no') { sel.value = prev; teNote(); return modelBox('这个文本编码器 tela 用不了', `${t.name}：${t.why}。`, `需要的是 ${r.te_default}，放到 models\\text_encoders。`); }
+      if (t && t.level === 'maybe' && !(await askBox('这个文本编码器没验证过', { sub: `${t.why}。可以先试：加载失败的话生成会报错，到时再换回默认。`, ok: '用它试试', cancel: '不用了' }))) { sel.value = prev; teNote(); return; }
+      prev = sel.value; teNote(); saveNow();
+    };
+  }
+  if ($('#s_vaeF')) {
+    let prev = $('#s_vaeF').value;
+    $('#s_vaeF').onchange = () => {
+      const sel = $('#s_vaeF'), t = ((r.vae && r.vae.files) || []).find(x => x.name === sel.value);
+      if (t && t.level === 'no') { sel.value = prev; return modelBox('这个文件不能当视频 VAE', `${t.name}：${t.why}。`, `需要的是 minimax_h3_video_vae_int8_convrot（fp16 版可选），放到 ${r.vae.dir}。`); }
+      prev = sel.value; saveNow();
+      if (t && t.kind === 'fp16') toast('fp16 的视频 VAE 只用来读参考素材；出片仍然用 int8 版', 'info', 5000);
+    };
+  }
+  $$('#s_vaeE button, #s_vaeD button').forEach(b => b.addEventListener('click', e => {
+    if (b.dataset.miss) { e.stopImmediatePropagation(); modelBox('缺少这个精度的视频 VAE', `模型目录的 vae 文件夹里没有 ${b.dataset.v} 版的视频 VAE${b.dataset.v === 'fp16' ? '（' + r.vae.fp16_file + '）' : ''}，或者文件不对。`, `下载后放到 ${r.vae.dir}`); }
+    else if (b.dataset.nogpu) { e.stopImmediatePropagation(); modelBox('这块显卡不支持 int4 解码', 'tela 的 int4 解码只支持 RTX 40 系及更早的显卡，RTX 50 系上选了会启动失败。', '用默认或 int8 即可。', false); }
+  }, true));
+  $$('#s_vram button, #s_pre button, #s_spark button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });
   $('#s_out').onclick = () => api('/api/open_dir', { dir: 'outputs' });
@@ -1889,6 +1993,13 @@ function switchTab(t) {
   if (!sel[t]) { const h = HIST.find(x => x.tab === t && x.status === 'done'); if (h) sel[t] = h.id; }
   closePop(); closeSheet(); renderAll();
 }
+// 嵌在画布里：画布切深浅色时发 {type:'studio-theme', theme}
+addEventListener('message', e => {
+  const d = e.data;
+  if (!d || d.type !== 'studio-theme' || !document.documentElement.classList.contains('embed-canvas')) return;
+  document.documentElement.classList.toggle('theme-dark', d.theme === 'dark');
+  try { renderThemeBtn(); } catch (_) { }
+});
 function renderThemeBtn() { $('#bTheme').innerHTML = ic(document.documentElement.classList.contains('theme-dark') ? 'sun' : 'moon'); }
 
 async function init() {
@@ -2131,22 +2242,47 @@ function planShotMd(md) {
 }
 // 读进来的分镜 md：显示在提示词框上面，点哪一块，提示词框里就是哪一块的提示词（可以改）。点「生成」才开始跑
 let MDM = null;          // { name, md, cur, on: [勾选], own: 读 md 之前提示词框里的内容, merge }
-function pickShotMd() {
+async function pickShotMd() {
+  // 能拿到文件句柄就用句柄：以后点「重新读取」可以直接再读一遍磁盘上的这个文件
+  if (window.showOpenFilePicker) {
+    try {
+      const [h] = await showOpenFilePicker({ types: [{ description: '分镜 md', accept: { 'text/markdown': ['.md', '.markdown'], 'text/plain': ['.txt'] } }] });
+      const f = await h.getFile(); return loadShotMd(f.name, await f.text(), { handle: h });
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+  }
   const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.md,.markdown,.txt,text/markdown,text/plain';
-  inp.onchange = async () => { const f = inp.files[0]; if (!f) return; try { loadShotMd(f.name, await f.text()); } catch (e) { toast('读取失败：' + e.message, 'err'); } };
+  inp.onchange = async () => { const f = inp.files[0]; if (!f) return; try { loadShotMd(f.name, await f.text(), { file: f }); } catch (e) { toast('读取失败：' + e.message, 'err'); } };
   inp.click();
 }
-function loadShotMd(name, text) {
+// 重新读取：md 在外面改过之后点一下，和 Easy H3 节点上的「刷新提示词」一样
+async function reloadShotMd() {
+  if (!MDM) return;
+  const src = MDM.src || {};
+  try {
+    let f = null;
+    if (src.handle) {
+      if (src.handle.queryPermission && (await src.handle.queryPermission({ mode: 'read' })) !== 'granted') await src.handle.requestPermission({ mode: 'read' });
+      f = await src.handle.getFile();
+    } else if (src.file) f = src.file;
+    if (!f) throw new Error('no file');
+    const text = await f.text();
+    loadShotMd(f.name, text, src, true);
+  } catch (e) {
+    toast('浏览器不让直接再读这个文件，请重新选一次', 'info', 4200); pickShotMd();
+  }
+}
+function loadShotMd(name, text, src = null, keep = false) {
   const md = parseShotMd(text);
   if (!md.blocks.length) return toast(md.errors[0] || '这个文件里没有找到分镜块（===== FEIHOU_SHOT 1 ===== 这样的分隔行）', 'err', 6000);
   const st = ST.ref;
   if (MDM) st.prompt = MDM.own;
+  const old = keep && MDM && MDM.md.blocks.length === md.blocks.length ? MDM : null;
   if (MDM) st.ratio = MDM.ownRatio;
-  MDM = { name, md, cur: 0, on: md.blocks.map(() => true), own: st.prompt, ownRatio: st.ratio, merge: md.blocks.length > 1 };
-  st.prompt = md.blocks[0].prompt;
+  MDM = { name, md, src, cur: old ? old.cur : 0, on: old ? old.on : md.blocks.map(() => true), own: st.prompt, ownRatio: st.ratio, merge: old ? old.merge : md.blocks.length > 1, cid: old ? old.cid : null };
+  st.prompt = md.blocks[MDM.cur].prompt;
   if (md.aspect) st.ratio = md.aspect;          // md 页头的 @aspect：画幅跟着 md 走（退出时恢复）
   if (tab !== 'ref') switchTab('ref'); else { renderComposer(); renderInspector(); renderAssets(); }
-  toast(`已读取 ${md.blocks.length} 个分镜块，检查后点「生成」开始`, 'info', 4200);
+  toast(keep ? `已重新读取 ${name}：${md.blocks.length} 个分镜块` : `已读取 ${md.blocks.length} 个分镜块，检查后点「生成」开始`, 'info', 4200);
 }
 function mdKeep() { if (MDM && tab === 'ref') MDM.md.blocks[MDM.cur].prompt = S().prompt; }
 function mdSelect(i) { mdKeep(); MDM.cur = i; ST.ref.prompt = MDM.md.blocks[i].prompt; renderComposer(); }
@@ -2165,12 +2301,13 @@ function renderMdStrip() {
   const chip = (p, i) => { const b = p.b, stt = stateOf(b.n);
     const tags = [b.pass ? '原片直出' : '', !b.video && !b.pass ? '不送视频' : '', b.pics ? (b.pics.length ? '图片 ' + b.pics.join('、') : '不送图片') : '', b.first ? '首帧=图片 ' + b.first : '',
       p.win === true ? '分窗口' + (p.winFrames ? ' ' + p.winFrames : '') : p.win === false ? '不分段' : '', b.audio ? (b.audio === 'forced' ? '原声' : '生成声音') : '', p.blur ? '脸部模糊 ' + (p.blur === 'auto' ? '自动' : p.blur + ' 档') : ''].filter(Boolean);
-    return `<div class="mdc ${i === MDM.cur ? 'on' : ''} ${p.bad ? 'bad' : ''} ${stt ? 's-' + stt : ''}" data-mdi="${i}" title="${esc(p.bad || '点一下，在下面看和改这一块的提示词')}">
+    return `<div class="mdc ${i === MDM.cur ? 'on' : ''} ${p.bad ? 'bad' : ''} ${stt ? 's-' + stt : ''}" data-mdi="${i}" title="${esc(p.bad || '点一下：勾选或取消这一块，并在下面看和改它的提示词')}">
       <input type="checkbox" data-mdk="${i}" ${p.bad ? 'disabled' : MDM.on[i] ? 'checked' : ''} title="生成时要不要跑这一块">
       <b>${b.n}</b>${stt ? `<em class="mds-s">${{ run: '生成中', wait: '排队中', done: '已完成', fail: '没跑成' }[stt]}</em>` : ''}<span class="num">${tm(b.start)}–${tm(b.end)} · ${p.len.toFixed(1)} 秒 · ${p.frames} 帧</span>${tags.map(t => `<i>${esc(t)}</i>`).join('')}</div>`; };
   const cur = plans[MDM.cur];
   el.innerHTML = `<div class="mds-h">${ic('doc', 's')}<b>分镜 md</b><span class="mds-n" title="${esc(MDM.name)}">${esc(MDM.name)}</span>
       <span class="mds-t">点「生成」后按顺序跑勾选的 ${n} 块${md.aspect ? ` · 画幅 ${md.aspect}（来自 md）` : ''}，其余参数用页面设置</span><span class="grow"></span>
+      <button class="link" data-mdall="all" title="勾上所有分镜块">全选</button><button class="link" data-mdall="inv" title="勾选的和没勾选的对调">反选</button>
       <label class="mds-m" title="全部跑完后，把各块按顺序接成一个视频"><input type="checkbox" id="mdMerge" ${MDM.merge ? 'checked' : ''}>跑完合并</label>
       <button class="link" data-mdx="1" title="退出分镜 md，提示词框恢复成读取之前的内容">退出</button></div>
     <div class="mds-l">${plans.map(chip).join('')}</div>
@@ -2207,10 +2344,14 @@ document.addEventListener('click', e => {
   const el = e.target.closest('#mdStrip'); if (!el || !MDM) return;
   const k = e.target.closest('[data-mdk]');
   if (k) { MDM.on[+k.dataset.mdk] = k.checked; return renderMdStrip(); }
+  const all = e.target.closest('[data-mdall]');
+  if (all) { const inv = all.dataset.mdall === 'inv'; planShotMd(MDM.md).forEach((p, i) => { MDM.on[i] = p.bad ? false : inv ? !MDM.on[i] : true; }); return renderMdStrip(); }
   if (e.target.id === 'mdMerge') { MDM.merge = e.target.checked; return; }
   if (e.target.closest('.mds-m')) return;
   if (e.target.closest('[data-mdx]')) return mdExit();
-  const c = e.target.closest('[data-mdi]'); if (c) mdSelect(+c.dataset.mdi);
+  // 点分镜块上任意位置：勾选 / 取消勾选，同时在下面显示这一块的提示词
+  const c = e.target.closest('[data-mdi]');
+  if (c) { const i = +c.dataset.mdi, box = c.querySelector('[data-mdk]'); if (box && !box.disabled) MDM.on[i] = !MDM.on[i]; if (i !== MDM.cur) mdSelect(i); renderMdStrip(); }
 });
 
 // ================================================================== 原片脸部模糊：预览
@@ -2226,5 +2367,20 @@ async function previewBlur() {
     <div class="lb-note">${st.found ? `脸部模糊 ${esc(st.text || '')} · ${st.found}/${st.frames} 帧找到了脸` : '这一段没有找到脸，不会做模糊'}${
       gaps.length ? ` · 没找到脸的时间段：${gaps.slice(0, 8).map(([a, b]) => `${a.toFixed(1)}–${b.toFixed(1)} 秒`).join('、')}${gaps.length > 8 ? '…' : ''}` : (st.found ? ' · 全程都找到了' : '')}</div>`;
   el.onclick = e => { if (e.target === el || e.target.closest('.close')) el.remove(); };
+  document.body.appendChild(el);
+}
+
+// 模型有问题时的弹窗：说明 + 去哪里下（用系统浏览器打开）
+function modelBox(title, why, how, links = true) {
+  const L = links ? (window._modelLinks || []) : [];
+  const el = document.createElement('div'); el.className = 'ask';
+  el.innerHTML = `<div class="ask-box mini" role="dialog" aria-modal="true"><h3>${esc(title)}</h3><p>${esc(why)}</p>${how ? `<p>${esc(how)}</p>` : ''}
+    ${L.length ? `<div class="mlinks"><span>下载地址</span>${L.map(([n, u]) => `<button class="mlink" data-u="${esc(u)}" title="${esc(u)}">${ic('download', 's')}${esc(n)}</button>`).join('')}</div>` : ''}
+    <div class="ask-foot"><button class="gbtn ask-ok" data-k="x">知道了</button></div></div>`;
+  el.onclick = async e => {
+    const b = e.target.closest('[data-u]');
+    if (b) { const x = await api('/api/open_url', { url: b.dataset.u }).catch(() => null); if (!x || !x.ok) { try { await navigator.clipboard.writeText(b.dataset.u); toast('打不开浏览器，地址已复制：' + b.dataset.u, 'info', 6000); } catch (err) { toast(b.dataset.u, 'info', 9000); } } return; }
+    if (e.target === el || e.target.closest('[data-k]')) el.remove();
+  };
   document.body.appendChild(el);
 }

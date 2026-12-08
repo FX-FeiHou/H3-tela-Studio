@@ -1221,3 +1221,46 @@ html:not(.theme-dark) .tabs { background:rgba(90,70,160,.07); }
 /* 素材栏里的分镜 md */
 .acard.mdcard.over { outline:2px dashed var(--accent); outline-offset:2px; }
 .acard.mdcard .t b { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+/* 模型问题弹窗里的下载地址 */
+.mlinks { display:flex; flex-direction:column; gap:6px; margin:10px 0 4px; }
+.mlinks > span { font-size:12px; color:var(--muted); }
+.mlink { display:flex; align-items:center; gap:8px; padding:9px 12px; border-radius:10px; border:1px solid var(--line); background:var(--soft); color:var(--text); font-size:13px; text-align:left; cursor:pointer; }
+.mlink:hover { border-color:var(--accent); color:var(--accent); }
+
+/* 下拉框展开的列表跟着主题走（原来两种主题都是白底，深色下字看不清） */
+select.inp { color:var(--text); }
+select.inp option { background:#f3f0fb; color:#231f30; }
+html.theme-dark select.inp option { background:#1c1929; color:#f1edfa; }
+.mds-h .link { white-space:nowrap; }
+
+/* 主模型列表：不支持的一组带一点红底 */
+.pop .it.bad { background:color-mix(in srgb, var(--danger) 8%, transparent); }
+.pop .it.bad:hover, .pop .it.bad.kb { background:color-mix(in srgb, var(--danger) 14%, transparent); }
+.pop .it.bad + .it.bad { margin-top:2px; }
+/* 进度条上的“全部停止” */
+.xbtn.all { margin-left:6px; color:var(--danger); border-color:color-mix(in srgb, var(--danger) 40%, transparent); }
+.xbtn.all:hover { background:var(--danger-soft); }
+
+/* 进度条一行放不下时：按钮不折行、不被挤出框；框加宽，标题和预估时间可以被截短 */
+.run { width:min(680px, calc(100% - 32px)); }
+.run-top .xbtn { flex:none; white-space:nowrap; }
+.run-top .xbtn.all { margin-left:0; }
+.run-top .tt { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.run-top .eta { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+.run-top .time { flex:none; }
+
+/* 素材库：清理模式 */
+.lib-bar { display:flex; align-items:center; gap:10px; margin:-4px 0 10px; font-size:12.5px; color:var(--muted); }
+.lib-bar .gbtn:disabled { opacity:.45; pointer-events:none; }
+.lib-it .pk { position:absolute; top:6px; right:6px; width:22px; height:22px; border-radius:50%; display:flex; align-items:center; justify-content:center; color:#fff; background:rgba(20,16,32,.5); border:1.5px solid rgba(255,255,255,.75); }
+.lib-it.sel { box-shadow:0 0 0 2px var(--accent); }
+.lib-it.sel .pk { background:var(--accent); border-color:var(--accent); }
+.lib-it.sel img { opacity:.72; }
+#dwTools { display:flex; align-items:center; gap:12px; }
+
+.lib-bar .gbtn.danger { color:var(--danger); border-color:color-mix(in srgb, var(--danger) 40%, transparent); }
+
+/* 报错的英文原文：小一号、淡一点，放在中文说明下面 */
+.empty.err p.raw { margin-top:10px; font-size:11.5px; color:var(--faint); font-family:ui-monospace, Consolas, monospace; user-select:text; }
+.histtip .ht-raw { margin-top:4px; font-size:11px; color:var(--faint); word-break:break-all; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }

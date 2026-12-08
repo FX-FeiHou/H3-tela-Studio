@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 自带的精简版 Python 不会自动把脚本目录加进来
 import updater
+import tela_errors
 
 ROOT = Path(__file__).resolve().parent            # .../H3-tela/webui
 TELA_HOME = ROOT.parent                           # .../H3-tela
@@ -121,7 +122,7 @@ def support_models(fix=False):
             if (m / d).is_dir():
                 for f in (m / d).rglob("*.safetensors"):
                     try:
-                        if re.search(pat, f.name, re.I) and f.stat().st_size > 2**20:
+                        if re.search(pat, f.name, re.I) and f.stat().st_size > 2**20 and not (sub == "text_encoders" and check_text_encoder(f)[0] == "no"):
                             cands.append(f)
                     except OSError:
                         pass
@@ -144,6 +145,245 @@ def support_models(fix=False):
                 missing.append(f"{label}找到了 {src.name}，但 tela 只认 {name}，自动建链接又失败了（{e.strerror or e}）。"
                                f"请把它复制一份，改名为 {name}，放到 {m / sub}")
     return linked, missing
+
+
+# ---- 文本编码器 / 视频 VAE 的选项。
+#      tela 没有换文本编码器的参数，只认 text_encoders 里固定的那个文件名。要换，就另建一个「影子」模型目录：
+#      diffusion_models、vae、loras 是指回原文件夹的目录链接，text_encoders 里放一个用标准名字的硬链接，指向选中的文件。
+#      都不占空间，原来的文件不动。视频 VAE 的精度用 tela 自己的 --quant 参数。
+TE_NAME = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+
+
+def text_encoders():
+    """text_encoders 里的文件。ok = 名字看起来是 tela 能用的（Qwen3-VL 32B 的 int8 版）。"""
+    d = models_dir() / "text_encoders"
+    out = []
+    if d.is_dir():
+        for f in sorted(d.rglob("*.safetensors"), key=lambda x: x.name.lower()):
+            try:
+                if f.stat().st_size < 2**20:
+                    continue
+            except OSError:
+                continue
+            lv, why = check_text_encoder(f)
+            out.append({"name": f.relative_to(d).as_posix(), "default": f.name == TE_NAME, "level": lv, "why": why, "ok": lv == "ok"})
+    return out
+
+
+# 模型去哪里下。只放确认过的地址
+MODEL_LINKS = [["小肥猴网盘（夸克）", "https://pan.quark.cn/s/73cc0f024eb7"],
+               ["魔搭 ModelScope · Comfy-Org/MiniMax-H3", "https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3"],
+               ["Hugging Face · Comfy-Org/MiniMax-H3", "https://huggingface.co/Comfy-Org/MiniMax-H3"]]
+VAE_NAMES = {"int8": "minimax_h3_video_vae_int8_convrot.safetensors", "fp16": "minimax_h3_video_vae_fp16.safetensors"}
+_VAE_CACHE = {}
+
+
+def check_video_vae(path):
+    """(level, kind, why)。按文件里的标记和精度认，不看文件名，改过名的也认得出。kind = int8 / fp16。"""
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime)
+    except OSError:
+        return "no", "", "文件读不了"
+    if key in _VAE_CACHE:
+        return _VAE_CACHE[key]
+    h = st_header(path)
+    if h is None:
+        res = ("no", "", "不是 safetensors 文件，或者文件没下完整")
+    else:
+        meta = h.pop("__metadata__", None) or {}
+        dts = {v.get("dtype") for v in h.values() if isinstance(v, dict)}
+        if "minimax_h3_video_vae" not in meta:
+            other = "音频 VAE" if "minimax_h3_audio_vae" in meta else "别的模型的 VAE"
+            res = ("no", "", f"不是 H3 的视频 VAE（文件里没有它的标记，看起来是{other}）")
+        elif "I8" in dts:
+            res = ("ok", "int8", "")
+        elif dts <= {"F16"}:
+            res = ("ok", "fp16", "")
+        else:
+            res = ("no", "", "是 H3 的视频 VAE，但精度不是 tela 能用的 int8 或 fp16")
+    _VAE_CACHE[key] = res
+    return res
+
+
+def video_vaes():
+    """模型目录 vae 文件夹里的文件，逐个检测能不能当视频 VAE。"""
+    d = models_dir() / "vae"
+    out = []
+    if d.is_dir():
+        for f in sorted(d.rglob("*.safetensors"), key=lambda x: x.name.lower()):
+            try:
+                if f.stat().st_size < 2**20:
+                    continue
+            except OSError:
+                continue
+            lv, kind, why = check_video_vae(f)
+            out.append({"name": f.relative_to(d).as_posix(), "level": lv, "kind": kind, "why": why})
+    return out
+
+
+def picked_vae():
+    """设置里手动选的视频 VAE：(文件, 精度)。没选、文件不在了或用不了就是 (None, "")，走自动扫描。"""
+    vf = str(SETTINGS.get("vae_file") or "")
+    if not vf:
+        return None, ""
+    f = models_dir() / "vae" / vf
+    if not f.is_file():
+        return None, ""
+    lv, kind, _ = check_video_vae(f)
+    return (f, kind) if lv != "no" else (None, "")
+_HEAD_CACHE = {}
+_GPU_CC = {"cc": None, "asked": False}
+
+
+def st_header(path):
+    """safetensors 的文件头（哪些权重、什么精度、多大），只读开头几 MB，不加载模型。读不了返回 None。"""
+    try:
+        with open(path, "rb") as f:
+            n = int.from_bytes(f.read(8), "little")
+            if not 2 <= n <= 256 * 2**20:
+                return None
+            return json.loads(f.read(n))
+    except Exception:
+        return None
+
+
+def check_text_encoder(path):
+    """(level, why)。ok = 和 tela 认的那份同一种格式；maybe = 对得上大半但有差别，没验证过；no = 肯定用不了。"""
+    try:
+        st = Path(path).stat()
+        key = (str(path), st.st_size, st.st_mtime)
+    except OSError:
+        return "no", "文件读不了"
+    if key in _HEAD_CACHE:
+        return _HEAD_CACHE[key]
+    h = st_header(path)
+    if h is None:
+        res = ("no", "不是 safetensors 文件，或者文件没下完整")
+    else:
+        meta = h.pop("__metadata__", None) or {}
+        layers = set()
+        for k in h:
+            m = re.search(r"layers\.(\d+)\.", k)
+            if m:
+                layers.add(int(m.group(1)))
+        n = max(layers) + 1 if layers else 0
+        dts = {v.get("dtype") for v in h.values() if isinstance(v, dict)}
+        if n != 50:
+            res = ("no", f"这是 {n} 层的模型。H3 要的是 Qwen3-VL 32B（50 层），小一号的 4B、8B 或别的型号都不行" if n else "里面没有语言模型的权重，不是文本编码器")
+        elif "I8" not in dts:
+            prec = "fp8" if "F8_E4M3" in dts else "bf16 / fp16"
+            res = ("no", f"精度是 {prec}。tela 只能加载 int8 convrot 版")
+        elif "minimax_h3_te" not in meta:
+            res = ("maybe", "层数和精度对得上，但文件里没有 H3 文本编码器的标记，tela 能不能加载没验证过")
+        elif any(k.endswith("embed_tokens.weight_scale") for k in h):
+            res = ("no", "这是改过的版本（比如 uncensored），词表也做了量化，和官方那份格式不一样，tela 加载不了")
+        else:
+            res = ("ok", "")
+    _HEAD_CACHE[key] = res
+    return res
+
+
+def gpu_cc():
+    """显卡的计算能力代号（tela doctor 报的，比如 5090 是 120）。第一次问的时候在后台查，查到之前返回 None。"""
+    if not _GPU_CC["asked"]:
+        _GPU_CC["asked"] = True
+
+        def ask():
+            try:
+                r = run([tela_exe(), "doctor", "--json"], timeout=60)
+                _GPU_CC["cc"] = int(json.loads(r.stdout.decode("utf-8", "replace"))["gpu"]["cc"])
+            except Exception:
+                pass
+        threading.Thread(target=ask, daemon=True).start()
+    return _GPU_CC["cc"]
+
+
+def vae_info():
+    """视频 VAE 的两种精度各自能不能选。"""
+    v = models_dir() / "vae"
+
+    def has(name, dtype):
+        h = st_header(v / name) if (v / name).is_file() else None
+        return bool(h) and any(isinstance(x, dict) and x.get("dtype") == dtype for x in h.values())
+    cc = gpu_cc()
+    pk = picked_vae()[1]
+    return {"int8": pk == "int8" or has("minimax_h3_video_vae_int8_convrot.safetensors", "I8"), "fp16": pk == "fp16" or has("minimax_h3_video_vae_fp16.safetensors", "F16"),
+            "files": video_vaes(), "picked": pk,
+            "fp16_file": "minimax_h3_video_vae_fp16.safetensors", "dir": str(v), "cc": cc, "int4": None if cc is None else cc < 90}
+
+
+def _mkjunction(target: Path, link: Path):
+    if link.exists():
+        return
+    if os.path.lexists(link):
+        os.rmdir(link)
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    except Exception:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, creationflags=0x08000000)
+
+
+def tela_opts():
+    """会影响 tela 启动参数的设置；变了就要重新加载。"""
+    te = str(SETTINGS.get("text_encoder") or "")
+    return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""))
+
+
+def _hardlink(src, dst):
+    if dst.exists() and not os.path.samefile(dst, src):
+        dst.unlink()                                     # 只会删我们自己在影子目录里建的旧链接
+    if not dst.exists():
+        os.link(src, dst)
+
+
+def tela_models():
+    """交给 tela 的模型目录和缓存标记。没手动换文本编码器、视频 VAE 就是原目录。
+    换了的话另建一个「影子」目录：里面全是指向原文件的链接，只把选中的那个文件挂在 tela 认的名字上。原文件不动、不占空间。"""
+    m = models_dir()
+    te = tela_opts()[0]
+    if os.name != "nt":
+        return m, ""
+    te_src = m / "text_encoders" / te if te else None
+    if te_src and not te_src.is_file():
+        log(f"设置里选的文本编码器不在了：{te}，改用默认的")
+        te_src = None
+    vae_src, kind = picked_vae()
+    if SETTINGS.get("vae_file") and not vae_src:
+        log(f"设置里选的视频 VAE 不在了或用不了：{SETTINGS.get('vae_file')}，改用自动扫描")
+    if vae_src and vae_src.parent == m / "vae" and vae_src.name == VAE_NAMES[kind]:
+        vae_src = None                                   # 选的就是标准名字的那个，不用绕
+    if not te_src and not vae_src:
+        return m, ""
+    te_tag = hashlib.sha1(str(te_src).lower().encode("utf-8")).hexdigest()[:8] if te_src else ""
+    tag = te_tag if not vae_src else hashlib.sha1(f"{te_src}|{vae_src}".lower().encode("utf-8")).hexdigest()[:8]
+    sh = m / "_h3tela_shadow" / tag
+    try:
+        sh.mkdir(parents=True, exist_ok=True)
+        for sub in ("diffusion_models", "loras") + (() if te_src else ("text_encoders",)) + (() if vae_src else ("vae",)):
+            if (m / sub).is_dir():
+                _mkjunction(m / sub, sh / sub)
+        if te_src:
+            (sh / "text_encoders").mkdir(exist_ok=True)
+            if (m / "text_encoders" / "qwen2-tokenizer").is_dir():
+                _mkjunction(m / "text_encoders" / "qwen2-tokenizer", sh / "text_encoders" / "qwen2-tokenizer")
+            _hardlink(te_src, sh / "text_encoders" / TE_NAME)
+        if vae_src:
+            (sh / "vae").mkdir(exist_ok=True)
+            for f in (m / "vae").iterdir():              # 其余的 VAE（音频、生图、另一种精度的视频 VAE）照原样带过去
+                if f.is_file() and f.suffix == ".safetensors" and f.name != VAE_NAMES[kind]:
+                    _hardlink(f, sh / "vae" / f.name)
+            _hardlink(vae_src, sh / "vae" / VAE_NAMES[kind])
+        if not (sh / "diffusion_models").exists():
+            raise OSError("目录链接没建成")
+    except OSError as e:
+        raise RuntimeError(f"换模型文件失败：建链接时出错（{e.strerror or e}）。可以在设置里把文本编码器、视频 VAE 改回默认 / 自动")
+    if te_src:
+        log(f"文本编码器：用 {te}（通过链接交给 tela，原文件没动）")
+    if vae_src:
+        log(f"视频 VAE：用 {vae_src.name}（{kind}，通过链接交给 tela，原文件没动）")
+    return sh, te_tag
 
 
 def models_note():
@@ -540,6 +780,17 @@ def save_index():
         save_json(INDEX_FILE, INDEX)
 
 
+# 素材回收站：工作台自己的，在 inputs\_trash 里。清理素材 = 把文件挪进来，素材库不再显示；在回收站里再删才是真的删。
+TRASH = INPUTS / "_trash"
+TRASH_FILE = INDEX_FILE.with_name("trash.json")
+TRASH_IDX = load_json(TRASH_FILE, {})
+
+
+def save_trash():
+    with IDX_LOCK:
+        save_json(TRASH_FILE, TRASH_IDX)
+
+
 def register_input(p: Path, name, kind, origin="upload"):
     meta = probe(p) if kind in ("video", "image", "audio") else {}
     poster = make_poster(p, kind)
@@ -755,8 +1006,28 @@ class TelaServe:
                 self.state, self.error = "error", "模型不全，tela 没法启动。" + "；".join(miss)
                 self._push(self.error)
                 return False
-            cmd = [tela_exe(), "serve", "--models", ascii_path(models_dir()),
+            try:
+                mdir, te_tag = tela_models()
+            except RuntimeError as e:
+                self.state, self.error = "error", str(e)
+                self._push(self.error)
+                return False
+            self.opts = tela_opts()
+            cmd = [tela_exe(), "serve", "--models", ascii_path(mdir),
                    "--checkpoint", ascii_path(checkpoint), "--lora", "none"]
+            enc = self.opts[1]
+            if enc == "auto" and picked_vae()[1] == "fp16":
+                enc = "fp16"
+            if enc in ("int8", "fp16"):
+                cmd += ["--quant", f"vae-video-enc={enc}"]
+            if self.opts[2] in ("int8", "int4"):
+                cmd += ["--quant", f"vae-video-dec={self.opts[2]}"]
+            env = dict(os.environ, NO_COLOR="1")
+            if te_tag:
+                # 换了文本编码器：tela 的缓存另放一处，免得用到默认编码器算过的结果
+                tc = CACHE / f"tela-te-{te_tag}"
+                tc.mkdir(parents=True, exist_ok=True)
+                env["TELA_CACHE"] = ascii_path(tc)
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -772,10 +1043,10 @@ class TelaServe:
             try:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, cwd=str(TELA_HOME),
-                                             env=dict(os.environ, NO_COLOR="1"), creationflags=NOFLAGS)
+                                             env=env, creationflags=NOFLAGS)
                 bind_child(self.proc)
             except Exception as e:
-                self.state, self.error = "error", f"无法启动 tela：{e}"
+                self.state, self.error = "error", f"无法启动 tela：{tela_errors.explain(str(e))[0]}（{e}）。检查 设置 里 tela 程序的位置对不对"
                 return False
             self.profile = (checkpoint, tuple(lora_key(l) for l in loras))
             self.state, self.error, self.started_at = "starting", "", time.time()
@@ -793,7 +1064,8 @@ class TelaServe:
                         mark_bad(checkpoint)
                         self.error = bad_msg(checkpoint)
                     else:
-                        self.error = tela_fail_hint(tail) or ("tela 启动失败：" + " | ".join(tail))
+                        zh, raw = tela_errors.explain(" | ".join(tail))
+                        self.error = tela_fail_hint(tail) or (f"tela 启动失败：{zh}" + (f"（原文：{raw[-300:]}）" if raw else ""))
                 return False
             if self.fetch_health().get("ready"):
                 with self.lock:
@@ -801,7 +1073,7 @@ class TelaServe:
                 return True
             time.sleep(1)
         with self.lock:
-            self.state, self.error = "error", "等待 tela 就绪超时"
+            self.state, self.error = "error", "等了 15 分钟 tela 还没准备好。模型可能放在很慢的硬盘上，或者内存不够在反复读盘；关掉占内存的程序再试，日志里能看到它卡在哪一步"
         return False
 
     def stop(self):
@@ -1373,13 +1645,14 @@ def run_job(job):
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
-    if not TELA.alive() or TELA.profile != want or TELA.state != "ready" or getattr(TELA, "spark", "on") != spark_now:
+    if not TELA.alive() or TELA.profile != want or TELA.state != "ready" or getattr(TELA, "spark", "on") != spark_now or getattr(TELA, "opts", tela_opts()) != tela_opts():
         job["stage"] = "加载模型"
         log("加载模型 " + Path(prof["checkpoint"]).name + "".join(f" + {Path(l['file']).name}:{l['strength']}" for l in prof["loras"]))
         if Path(prof["checkpoint"]).name in bad_ckpts() or not is_pruned(prof["checkpoint"]):
             raise RuntimeError(bad_msg(prof["checkpoint"]))
         if not TELA.start(prof["checkpoint"], prof["loras"]):
-            raise RuntimeError(TELA.error or "tela 启动失败")
+            te = tela_opts()[0]
+            raise RuntimeError((TELA.error or "tela 启动失败") + (f"。现在用的是自选文本编码器 {te}，可能是它加载不了，请在设置里换回默认" if te else ""))
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if job.get("expand"):
@@ -1433,7 +1706,11 @@ def run_job(job):
     if job.get("cancel"):
         raise RuntimeError("已取消")
     if not res.get("ok"):
-        raise RuntimeError(res.get("error") or "tela 返回失败")
+        err = res.get("error") or "tela 返回失败"
+        te = getattr(TELA, "opts", ("",))[0]
+        if te and re.search(r"text|encoder|qwen|tokeniz|embed|shape|tensor|safetensors|missing|not found", err, re.I):
+            err += f"。现在用的是自选文本编码器 {te}，多半是它加载不了，请在设置里换回默认"
+        raise RuntimeError(err)
     job["result"] = res
     if out.exists():
         job["stage"] = "收尾"
@@ -1465,13 +1742,13 @@ def worker():
             log(f"完成 {job['id'][:6]} · 用时 {time.time() - job['started_at']:.0f} 秒 · {Path(job.get('out') or '').name}")
         except Exception as e:
             job["status"] = "cancelled" if job.get("cancel") else "failed"
-            job["error"] = str(e)
+            job["error"], job["error_raw"] = tela_errors.explain(str(e))      # 英文报错翻成中文，原文另存
             log(("已取消 " if job.get("cancel") else "失败 ") + f"{job['id'][:6]} · {e}")
         job["finished_at"] = time.time()
         job["stage"] = ""
         with QUEUE_LOCK:
             CURRENT["job"] = None
-        rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
+        rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at")}
         rec["star"] = False
@@ -1605,8 +1882,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA),
-                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note()})
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
+                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
+                                   "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
         if path == "/api/busy":
             return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
         if path == "/api/update":
@@ -1621,16 +1899,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "items": items})
         if path == "/api/inputs":
             with IDX_LOCK:
-                items = [v for v in INDEX.values() if Path(v["path"]).is_file()]
+                items = [v for v in INDEX.values() if not v.get("hidden") and Path(v["path"]).is_file()]
             items.sort(key=lambda x: x.get("created", 0), reverse=True)
-            return self.send_json({"ok": True, "items": items[:400]})
+            return self.send_json({"ok": True, "items": items[:400], "trash": sum(1 for f in TRASH.iterdir() if f.is_file()) if TRASH.is_dir() else 0})
+        if path == "/api/inputs/trash":
+            with IDX_LOCK:
+                items = [v for v in TRASH_IDX.values() if Path(v["path"]).is_file()]
+                known = {Path(v["path"]).name for v in items}
+            if TRASH.is_dir():                           # 回收站里有、但记录丢了的文件，也列出来
+                items += [{"path": str(f), "name": f.name, "kind": kind_of(f.name), "meta": {}, "poster": None, "trashed": f.stat().st_mtime}
+                          for f in TRASH.iterdir() if f.is_file() and f.name not in known]
+            items.sort(key=lambda x: x.get("trashed", 0), reverse=True)
+            return self.send_json({"ok": True, "items": items})
         return self.send_json({"ok": False, "error": "not found"}, 404)
 
     def status(self):
         if TELA.alive() and TELA.state == "ready" and not CURRENT["job"]:
             TELA.fetch_health()
         if TELA.state in ("ready", "starting") and not TELA.alive():
-            TELA.state, TELA.error = "error", "tela serve 意外退出"
+            tail = " | ".join(list(TELA.log)[-3:])
+            zh, raw = tela_errors.explain(tail)
+            TELA.state, TELA.error = "error", "tela 自己退出了。" + (zh if raw and "还不认识" not in zh else "最常见的原因是显存或系统内存不够；具体看「日志」的最后几行")
         cur = CURRENT["job"]
         brief = None
         if cur:
@@ -1674,6 +1963,70 @@ class Handler(BaseHTTPRequestHandler):
         p = INPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
         p.write_bytes(data)
         return self.send_json({"ok": True, **register_input(p, name, kind_of(name))})
+
+    def post_api_inputs_clear(self):
+        """清理素材：把 inputs 里的这份副本挪进工作台自己的回收站，素材库里不再显示。不删文件。"""
+        n = 0
+        TRASH.mkdir(parents=True, exist_ok=True)
+        for x in (self.read_json().get("paths") or []):
+            p = INPUTS / Path(str(x)).name                # 只认 inputs 文件夹里的文件名，别处的路径一律不动
+            if not p.is_file():
+                continue
+            try:
+                os.replace(p, TRASH / p.name)
+            except OSError as e:
+                log(f"清理素材：{p.name} 没能移进回收站（{e.strerror or e}）")
+                continue
+            with IDX_LOCK:
+                item = INDEX.pop(p.name, None) or {"name": p.name, "kind": kind_of(p.name), "meta": {}, "poster": None}
+                TRASH_IDX[p.name] = dict(item, path=str(TRASH / p.name), trashed=time.time())
+            n += 1
+        save_index()
+        save_trash()
+        return self.send_json({"ok": True, "cleared": n})
+
+    def post_api_inputs_restore(self):
+        """从回收站还原到素材库。"""
+        n = 0
+        for x in (self.read_json().get("paths") or []):
+            name = Path(str(x)).name
+            src = TRASH / name
+            if not src.is_file() or (INPUTS / name).exists():
+                continue
+            try:
+                os.replace(src, INPUTS / name)
+            except OSError as e:
+                log(f"还原素材：{name} 失败（{e.strerror or e}）")
+                continue
+            with IDX_LOCK:
+                item = TRASH_IDX.pop(name, None)
+                if item:
+                    item.pop("trashed", None)
+                    INDEX[name] = dict(item, path=str(INPUTS / name))
+            if not item:
+                register_input(INPUTS / name, name, kind_of(name), origin="scan")
+            n += 1
+        save_index()
+        save_trash()
+        return self.send_json({"ok": True, "restored": n})
+
+    def post_api_inputs_purge(self):
+        """回收站里彻底删除。只删 inputs/_trash 里的文件，删了找不回来。"""
+        n = 0
+        for x in (self.read_json().get("paths") or []):
+            name = Path(str(x)).name
+            f = TRASH / name
+            try:
+                if f.is_file():
+                    f.unlink()
+                    n += 1
+            except OSError as e:
+                log(f"彻底删除：{name} 失败（{e.strerror or e}）")
+                continue
+            with IDX_LOCK:
+                TRASH_IDX.pop(name, None)
+        save_trash()
+        return self.send_json({"ok": True, "deleted": n})
 
     def post_api_inputs_delete(self):
         p = safe_file(self.read_json().get("path", ""))
@@ -1731,7 +2084,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "error": "tela 没有运行，显存不是它占的"}, 400)
             res = TELA.post("/free", {}, timeout=60)
             if not res.get("ok"):
-                return self.send_json({"ok": False, "error": res.get("error") or "tela 没有释放成功"}, 500)
+                return self.send_json({"ok": False, "error": tela_errors.explain(res.get("error"))[0] or "tela 没有释放成功"}, 500)
         else:
             TELA.stop()
             try:
@@ -1797,6 +2150,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": str(e)}, 500)
         return self.send_json({"ok": True, "path": out, "stats": st})
 
+    def post_api_open_url(self):
+        """用系统浏览器打开模型下载页。只开名单里的地址。"""
+        url = str(self.read_json().get("url") or "")
+        if url not in [u for _, u in MODEL_LINKS]:
+            return self.send_json({"ok": False, "error": "不在名单里的地址"}, 400)
+        try:
+            os.startfile(url)
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)}, 500)
+        return self.send_json({"ok": True})
+
     def post_api_expand(self):
         """预览：这句提示词会被补齐成什么样。"""
         body = self.read_json()
@@ -1843,6 +2207,17 @@ class Handler(BaseHTTPRequestHandler):
             TELA.stop()
             return self.send_json({"ok": True})
         return self.send_json({"ok": False, "error": "任务不存在"}, 404)
+
+    def post_api_jobs_cancel_all(self):
+        """停掉全部：排队的都撤掉，正在跑的取消。"""
+        with QUEUE_LOCK:
+            n = len(QUEUE)
+            QUEUE.clear()
+        cur = CURRENT["job"]
+        if cur:
+            cur["cancel"] = True
+            TELA.stop()
+        return self.send_json({"ok": True, "queued": n, "running": bool(cur)})
 
     def post_api_history_star(self):
         body = self.read_json()
@@ -1928,7 +2303,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api_settings(self):
         body = self.read_json()
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf"):
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file"):
             if k in body:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)
