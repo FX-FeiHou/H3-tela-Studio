@@ -111,7 +111,7 @@ def pack(base, target, out_zip):
 
 def mirrors(urls):
     def name(u, i):
-        return "GitHub" if u.startswith("https://github.com/") else "Cloudflare R2" if "img.fei-hou.net" in u else "香港服务器" if "auth.fei-hou.net" in u else f"备用线路 {i + 1}"
+        return "GitHub" if u.startswith("https://github.com/") else "Cloudflare R2" if ("img.fei-hou.net" in u or "dl.fei-hou.net" in u) else "香港服务器" if "auth.fei-hou.net" in u else f"备用线路 {i + 1}"
     return [{"id": f"source-{i + 1}", "name": name(u, i), "url": u} for i, u in enumerate(urls)]
 
 

@@ -130,6 +130,11 @@ def support_models(fix=False):
                         pass
         # 名字最接近标准名的优先：先看有没有指定的精度，再挑名字最短的
         cands.sort(key=lambda f: (0 if (prefer and prefer in f.name.lower()) else 1, len(f.name), f.name.lower()))
+        if not cands and sub == "text_encoders" and tela_caps()["new"]:
+            # 新引擎自己认官方的 4bit 编码器（int4 / nvfp4_awq），只有这种也能跑
+            if any(re.search(r"qwen3vl[_-]?32b.*minimax[_-]?h3.*(int4|nvfp4)", f.name, re.I)
+                   for d in dirs if (m / d).is_dir() for f in (m / d).rglob("*.safetensors")):
+                continue
         if not cands:
             if required:
                 missing.append(f"缺少{label}：把 {name} 放到 {m / sub}")
@@ -337,8 +342,9 @@ def _mkjunction(target: Path, link: Path):
 def tela_opts():
     """会影响 tela 启动参数的设置；变了就要重新加载。"""
     te = str(SETTINGS.get("text_encoder") or "")
+    new = tela_caps()["new"]          # 老引擎没有这两个参数，改了也不该重启它
     return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
-            str(SETTINGS.get("gpu_limit") or "off"), str(SETTINGS.get("text_quant") or "auto"))
+            str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto")
 
 
 def _hardlink(src, dst):
@@ -498,9 +504,14 @@ def _ascii_file(P: Path, store=None):
 def lora_arg(f):
     """LoRA 是按 models/loras 里的相对名字传给 tela 的。名字带中文的，在 loras/_h3tela_ascii 里建一个英文名的硬链接。"""
     f = str(f)
+    base = models_dir() / "loras"
+    if tela_caps()["new"]:
+        # tela 0.5.18 起，带 / 的名字按「相对当前目录的路径」找，不再去 models/loras 里找，
+        # 所以「H3/xxx.safetensors」会报 LoRA not found。改传完整路径（中文路径换成英文的链接）。
+        src = Path(f) if re.match(r"^[A-Za-z]:", f) else base / f
+        return ascii_path(src) if src.is_file() else str(src)
     if _is_ascii(f) or os.name != "nt":
         return f
-    base = models_dir() / "loras"
     src = Path(f) if re.match(r"^[A-Za-z]:", f) else base / f
     link = _ascii_file(src, base / "_h3tela_ascii") if src.is_file() else None
     if link:
@@ -919,7 +930,8 @@ def build_refmod(name, refs, size="1.0mp", concept="", description=""):
     cmd = [tela_exe(), "refmod"]
     for r in refs:
         cmd += ["--ref", f"{ascii_path(r)}:{size}"]
-    cmd += ["-o", name, "--models", str(models_dir())]
+    # 写到完整路径，模型目录也换成英文路径：目录里有中文时 tela 读不了
+    cmd += ["-o", ascii_path(refmod_dir() / f"{name}.safetensors"), "--models", ascii_path(models_dir())]
     if concept in ("character", "object", "style", "scene"):
         cmd += ["--concept", concept]
     if description.strip():
@@ -972,6 +984,15 @@ def make_fix_job(src):
         need = n + (5 - n % 17 + 17) % 17                 # tela 的帧数是 17k+5：底片末尾用最后一帧补够，出片后再裁回原长
         req["frames"] = need
         req["audio"] = "forced" if meta.get("audio") else "none"
+        # 长片沿用原来的分窗口；原来没分（比如分镜 md 拼起来的长片）又太长的，按默认 141/39 分，免得一口气吃爆显存
+        wf, wo = int(req0.get("window_frames") or 0), int(req0.get("window_overlap") or 0)
+        if not wf and need > 241:
+            wf, wo = 141, 39
+        if wf and need > wf:
+            req["window_frames"], req["window_overlap"] = wf, wo or 39
+            if req0.get("window_blend"):
+                req["window_blend"] = req0["window_blend"]
+            req["cfg"] = 1
         trim = {"path": out, "start": 0, "end": dur, "need": need / 24}
         if need > n:
             cut = round(dur, 3)
@@ -1057,7 +1078,7 @@ def scan_models():
             if not any(k in low for k in ("h3", "minimax", "viggle", "dasiwa")) or "music3" in low:
                 continue
             ckpts.append({"path": str(p), "name": p.name, "rel": rel, "gb": round(p.stat().st_size / 2**30, 1), "bad": p.name in bad or ckpt_unreadable(p)})
-    loras = []
+    loras, more = [], []      # more：名字看不出是 H3 的，放在「更多 LoRA」里让用户自己选
     lr = m / "loras"
     if lr.is_dir():
         for p in sorted(lr.rglob("*.safetensors"), key=lambda x: x.name.lower()):
@@ -1065,9 +1086,10 @@ def scan_models():
             low = rel.lower()
             if low.startswith("_h3tela_ascii/"):     # 给中文名 LoRA 建的英文名链接，不重复列出来
                 continue
-            if low.startswith("h3/") or any(k in low for k in ("minimax_h3", "pika_h3", "pi_h3")):
-                loras.append({"file": rel, "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
-    return {"checkpoints": ckpts, "loras": loras}
+            item = {"file": rel, "name": p.stem, "mb": round(p.stat().st_size / 2**20)}
+            (loras if low.startswith("h3/") or any(k in low for k in ("minimax_h3", "pika_h3", "pi_h3")) else more).append(item)
+    more.sort(key=lambda x: (x["file"].rsplit("/", 1)[0].lower() if "/" in x["file"] else "", x["name"].lower()))
+    return {"checkpoints": ckpts, "loras": loras, "loras_more": more}
 
 
 # ---------------------------------------------------------------- GPU 状态（后台采样）
@@ -1330,6 +1352,7 @@ def save_history():
 QUEUE = []
 QUEUE_LOCK = threading.Condition()
 CURRENT = {"job": None}
+REFMOD_BUSY = [False]                  # 正在做 RefMod：队列先等着
 
 
 def stage_from_log(lines, prev):
@@ -1858,8 +1881,8 @@ def run_job(job):
             except (TypeError, ValueError):
                 st, cp = 1.0, 1
             req.setdefault("options", [])
-            # 名字带中文的 RefMod 直接给文件路径（换成纯英文的），免得 tela 按名字找不到
-            tgt = nm if _is_ascii(nm) else ascii_path(refmod_dir() / f"{nm}.safetensors")
+            # 一律给完整文件路径（中文换成英文的）：按名字找时 tela 只看启动那会儿的模型目录，之后新做的会找不到
+            tgt = ascii_path(refmod_dir() / f"{nm}.safetensors")
             req["options"] = list(req["options"]) + [f"refmod={tgt}:{st:g}:{cp}"]
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
@@ -1951,8 +1974,8 @@ def run_job(job):
 def worker():
     while True:
         with QUEUE_LOCK:
-            while not QUEUE:
-                QUEUE_LOCK.wait()
+            while not QUEUE or REFMOD_BUSY[0]:          # 正在做 RefMod 时先不开下一条，免得两个 tela 抢显存
+                QUEUE_LOCK.wait(2)
             job = QUEUE.pop(0)
             CURRENT["job"] = job
         try:
@@ -1969,7 +1992,8 @@ def worker():
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
-                                       "created_at", "started_at", "render_started", "finished_at", "fix_of")}
+                                       "created_at", "started_at", "render_started", "finished_at", "fix_of",
+                                       "inpaint", "refmods", "autofix")}
         rec["star"] = False
         with HIST_LOCK:
             HISTORY.insert(0, rec)
@@ -2446,8 +2470,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api_refmods_build(self):
         body = self.read_json()
-        if CURRENT["job"]:
-            return self.send_json({"ok": False, "error": "正在生成，等这一条跑完再做 RefMod"}, 409)
+        with QUEUE_LOCK:
+            if CURRENT["job"] or REFMOD_BUSY[0]:
+                return self.send_json({"ok": False, "error": "正在生成（或正在做另一个 RefMod），等跑完再做"}, 409)
+            REFMOD_BUSY[0] = True
         try:
             rm = build_refmod(str(body.get("name") or "").strip(), body.get("refs"), str(body.get("size") or "1.0mp"),
                               str(body.get("concept") or ""), str(body.get("description") or ""))
@@ -2455,6 +2481,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "RefMod 做了 15 分钟还没完，已放弃"}, 500)
         except RuntimeError as e:
             return self.send_json({"ok": False, "error": str(e)}, 400)
+        finally:
+            with QUEUE_LOCK:
+                REFMOD_BUSY[0] = False
+                QUEUE_LOCK.notify_all()
         return self.send_json({"ok": True, "refmod": rm, "refmods": list_refmods()})
 
     def post_api_jobs_cancel(self):

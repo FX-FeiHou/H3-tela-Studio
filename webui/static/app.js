@@ -221,17 +221,20 @@ let filter = 'all';
 let UPLOADING = {};                   // `${tab}:${slot}` -> [{name,pct}]
 let lastCur = null;
 
+// 存档、历史记录里的老参数补齐成当前版本的样子：新加的素材格（额外视频、遮罩、底图…）没有就补空的
+function fillState(t, src) {
+  const s = Object.assign(DEF(t), src || {});
+  s.assets = Object.assign(DEF(t).assets, s.assets || {});
+  for (const k in s.assets) if (!Array.isArray(s.assets[k])) s.assets[k] = [];
+  if (s.preset === 'pika6') { s.preset = 'turbo8'; (s.plora = s.plora || {})['turbo8:0'] = PIKA_FILE; }
+  // 以前是按文件名猜是不是 pika，现在是开关：老的存档里已经换成 pika 的，开关算开着
+  if (s.pika === undefined) s.pika = /pika_h3_flex/i.test((s.plora || {})['turbo8:0'] || '');
+  return s;
+}
 function loadState() {
   let saved = {};
   try { saved = JSON.parse(localStorage.getItem('h3tela_v2') || '{}'); } catch (e) { }
-  for (const t of TAB_IDS) {
-    const d = DEF(t), s = Object.assign(d, saved[t] || {});
-    s.assets = Object.assign(DEF(t).assets, s.assets || {});
-    if (s.preset === 'pika6') { s.preset = 'turbo8'; (s.plora = s.plora || {})['turbo8:0'] = PIKA_FILE; }
-    // 以前是按文件名猜是不是 pika，现在是开关：老的存档里已经换成 pika 的，开关算开着
-    if (s.pika === undefined) s.pika = /pika_h3_flex/i.test((s.plora || {})['turbo8:0'] || '');
-    ST[t] = s;
-  }
+  for (const t of TAB_IDS) ST[t] = fillState(t, saved[t]);
   // 人物替换页的默认采样改成「加速 LoRA + pika」：老存档只改这一次，之后用户自己选的照旧记着
   if (!localStorage.getItem('h3tela_def_pika')) { localStorage.setItem('h3tela_def_pika', '1'); if (ST.ref && saved.ref) setPika(true, 'ref'); }
   try { sel = JSON.parse(localStorage.getItem('h3tela_sel') || '{}'); } catch (e) { }
@@ -258,7 +261,8 @@ function ckptOf(t = tab) {
 }
 const presetOf = (t = tab) => TABS[t].presets.find(p => p.id === ST[t].preset) || TABS[t].presets[0];
 const baseName = p => (p || '').split(/[\\/]/).pop();
-const loraByName = f => (CFG.loras.find(l => l.file === f) || CFG.loras.find(l => baseName(l.file) === baseName(f)) || {}).file;
+const allLoras = () => [...CFG.loras, ...(CFG.loras_more || [])];
+const loraByName = f => { const a = allLoras(); return (a.find(l => l.file === f) || a.find(l => baseName(l.file) === baseName(f)) || {}).file; };
 const LMODE = { '': '自动', fold: '融合', branch: '分支', ref: '仅参考' };
 const presetLoras = (t = tab) => { const pr = presetOf(t), ov = ST[t].plora || {}; return (pr.loras || []).map((l, i) => { const f = ov[pr.id + ':' + i]; return { ...l, file: (f && loraByName(f)) || loraByName(l.file) || '', want: l.file, picked: !!(f && loraByName(f)) }; }); };
 // sigma 表只看 pika 开关：开 = pika 的 6 步，关 = 预设自己的
@@ -911,7 +915,7 @@ function applyMeta(m, missing) {
   for (const k in f.assets) f.assets[k] = (f.assets[k] || []).filter(x => !gone.has(x.name) && !gone.has(baseName(x.path)));
   const seed = m.result && m.result.seed != null ? m.result.seed : (m.request || {}).seed;
   if (seed != null && seed !== -1) { f.seed = seed; f.seedLock = true; }
-  ST[m.tab] = Object.assign(DEF(m.tab), f);
+  ST[m.tab] = fillState(m.tab, f);
   save(); switchTab(m.tab);
   toast(missing.length ? `参数已读回，但有 ${missing.length} 个素材文件找不到了：${missing.slice(0, 3).join('、')}` : '提示词、素材和参数已读回，种子已固定成当时的', missing.length ? 'info' : 'ok', 5000);
 }
@@ -1122,7 +1126,8 @@ function bindInspector() {
 }
 
 // —— 可搜索下拉
-function popover(anchor, { items, value, onPick, placeholder, note }) {
+// more：{ label, hint, items }，列表末尾的「更多」入口。点开后接在后面；搜索时也一起搜，命中的排在后面
+function popover(anchor, { items, value, onPick, placeholder, note, more }) {
   closePop();
   const el = document.createElement('div'); el.className = 'pop'; el.id = 'pop';
   el.innerHTML = `<div class="search">${ic('search')}<input placeholder="${placeholder || '搜索'}"></div>${note ? `<div class="pop-note">${ic('info', 's')}<span>${note}</span></div>` : ''}<div class="list"></div>`;
@@ -1138,15 +1143,19 @@ function popover(anchor, { items, value, onPick, placeholder, note }) {
   const below = innerHeight - r.bottom > r.top || innerHeight - r.bottom > 420;
   if (below) { el.style.top = r.bottom + 6 + 'px'; el.style.maxHeight = Math.min(500, innerHeight - r.bottom - 18) + 'px'; } else { el.style.bottom = innerHeight - r.top + 6 + 'px'; el.style.maxHeight = Math.min(500, r.top - 18) + 'px'; }
   const list = $('.list', el), inp = $('input', el);
-  let kb = 0, shown = [];
+  let kb = 0, shown = [], open = !!(more && more.items.some(i => i.value === value));
   const draw = () => {
     const q = inp.value.trim().toLowerCase();
-    shown = items.filter(i => !q || (i.title + ' ' + (i.sub || '') + ' ' + (i.search || '')).toLowerCase().includes(q));
+    const hit = i => !q || (i.title + ' ' + (i.sub || '') + ' ' + (i.search || '')).toLowerCase().includes(q);
+    const main = items.filter(hit), extra = more && (open || q) ? more.items.filter(hit) : [];
+    shown = [...main, ...extra];
     let g = null, html = '';
     shown.forEach((it, i) => {
+      if (i === main.length) { g = null; html += `<div class="pop-more-h">${ic('layers', 's')}<span>${esc(more.label)}</span>${more.hint ? `<em>${esc(more.hint)}</em>` : ''}</div>`; }
       if (it.group && it.group !== g) { g = it.group; html += `<div class="grp">${esc(g)}</div>`; }
       html += `<button class="it ${i === kb ? 'kb' : ''} ${it.bad ? 'bad' : ''}" data-i="${i}"><div class="t"><b>${esc(it.title)}${it.bad ? '<i class="badtag">未剪枝</i>' : ''}</b>${it.sub ? `<span>${esc(it.sub)}</span>` : ''}</div>${it.value === value ? `<span class="ck">${ic('check')}</span>` : ''}</button>`;
     });
+    if (more && !open && !q && more.items.length) html += `<button class="pop-more" data-more="1">${ic('plus', 's')}<span><b>${esc(more.label)}</b><em>还有 ${more.items.length} 个${more.hint ? ' · ' + esc(more.hint) : ''}</em></span></button>`;
     list.innerHTML = html || `<div class="none">没有匹配项</div>`;
   };
   draw(); place(); inp.focus();
@@ -1157,7 +1166,10 @@ function popover(anchor, { items, value, onPick, placeholder, note }) {
     if (e.key === 'Enter' && shown[kb]) { onPick(shown[kb].value); closePop(); }
     $('.it.kb', list)?.scrollIntoView({ block: 'nearest' });
   });
-  list.addEventListener('click', e => { const b = e.target.closest('.it'); if (b) { onPick(shown[+b.dataset.i].value); closePop(); } });
+  list.addEventListener('click', e => {
+    if (e.target.closest('.pop-more')) { const y = list.scrollTop; open = true; draw(); list.scrollTop = y; return; }
+    const b = e.target.closest('.it'); if (b) { onPick(shown[+b.dataset.i].value); closePop(); }
+  });
   setTimeout(() => document.addEventListener('pointerdown', _popOut, true));
 }
 function _popOut(e) { if (!e.target.closest('#pop')) closePop(); }
@@ -1201,9 +1213,11 @@ async function makeRefmod() {
 async function pickLora(anchor, idx, pi) {
   await refreshModels(true);
   const cur = pi !== undefined ? presetLoras()[pi].file : idx === null ? null : S().loras[idx].file;
-  const items = CFG.loras.map(l => ({ value: l.file, title: l.name, sub: `${l.mb} MB · ${l.file.split('/').slice(0, -1).join('/') || 'loras'}`, group: l.file.includes('/') ? l.file.split('/')[0] : 'loras' }));
+  const row = l => ({ value: l.file, title: l.name, sub: `${l.mb} MB · ${l.file.split('/').slice(0, -1).join('/') || 'loras'}`, group: l.file.includes('/') ? l.file.split('/')[0] : 'loras' });
+  const items = CFG.loras.map(row), extra = (CFG.loras_more || []).map(row);
   popover(anchor, {
-    items, value: cur, placeholder: `搜索 ${items.length} 个 LoRA`,
+    items, value: cur, placeholder: `搜索 ${items.length + extra.length} 个 LoRA`,
+    more: extra.length ? { label: '更多 LoRA', hint: '名字里看不出是 H3 的，不一定能用', items: extra } : null,
     onPick: v => { if (pi !== undefined) { const s = S(); (s.plora = s.plora || {})[presetOf().id + ':' + pi] = v; if (presetOf().pika && pi === 0) { s.pika = /pika_h3_flex/i.test(v); s.steps = ''; } } else if (idx === null) S().loras.push({ file: v, strength: 1 }); else S().loras[idx].file = v; save(); renderInspector(); },
   });
 }
@@ -1425,7 +1439,12 @@ function renderResbar(h) {
 }
 async function resultAction(a, h) {
   if (a === 'star') { h.star = !h.star; await api('/api/history/star', { id: h.id, star: h.star }); renderResbar(selItem()); renderDock(true); }
-  if (a === 'again') { await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand }); }
+  if (a === 'again') {
+    // 修脸出来的那条：再来 = 对原片再修一次
+    if (h.fix_of && HIST.some(x => x.id === h.fix_of)) { const r = await api('/api/facefix', { id: h.fix_of }); toast(r.ok ? '对原片再修一次，已排进队列' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); return; }
+    await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand,
+      inpaint: h.inpaint || undefined, refmods: h.refmods || undefined, autofix: h.autofix || undefined, blur: typeof h.blur === 'string' ? h.blur : undefined });
+  }
   if (a === 'reuse') reuse(h);
   if (a === 'fix') { const r = await api('/api/facefix', { id: h.id }); toast(r.ok ? '修脸任务已排进队列，修好的会作为新的一条出现在历史里' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); }
   if (a === 'open') api('/api/open', { path: h.out });
@@ -1441,7 +1460,7 @@ async function resultAction(a, h) {
 }
 function reuse(h) {
   if (!h || !h.form) return;
-  ST[h.tab] = Object.assign(DEF(h.tab), deep(h.form));
+  ST[h.tab] = fillState(h.tab, deep(h.form));
   save(); switchTab(h.tab); toast('参数和素材已填回');
 }
 
