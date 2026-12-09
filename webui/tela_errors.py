@@ -26,6 +26,18 @@ def _ext(m, t):
     return f"不支持这种格式的素材（{m.group(1) or '未知格式'}）。图片请用 png / jpg，视频请用 mp4，换一下格式再放进来。"
 
 
+def _shape(m, t):
+    name = m.group(1) or "有一个模型文件"
+    if "_h3tela_shadow" in t:                             # 走的是工作台建的链接，文件名是标准名，真正的文件是设置里自选的那个
+        name = "（设置里自选的那个）"
+    if re.search(r"text_encoders|qwen", t, re.I):
+        return (f"文本编码器 {name} 不是 tela 能用的版本（比如 w4a8、int4 这类再压缩过的，或者别的型号）。"
+                "到 设置 → 文本编码器 换回「默认」，用官方的 qwen3vl_32b_minimax_h3_int8_convrot。")
+    if re.search(r"[\\/]vae[\\/]|_vae", t, re.I):
+        return f"VAE 文件 {name} 不是 tela 能用的版本。到 设置 → 视频 VAE 文件 改回「自动扫描」，用官方的 minimax_h3_video_vae_int8_convrot。"
+    return f"{name} 的内部结构和 tela 要的不一样：不是给 H3 用的，或者是 tela 不支持的压缩版本。换成官方的 int8 版。"
+
+
 def _win32(m, t):
     return {"2": "找不到文件：路径不对，或者文件被移走了。", "3": "找不到文件夹：路径不对，或者文件夹被移走了。",
             "5": "没有权限读这个文件：换一个文件夹放模型，或者检查杀毒软件有没有拦。",
@@ -37,7 +49,70 @@ def _win32(m, t):
 
 # (英文片段的正则, 中文说明 或 生成说明的函数)。从上到下第一个匹配的生效，具体的放前面。
 _TABLE = [
+    # ---- 新版 tela：局部重绘 / 脸部修复
+    (r"mask has no active pixels",
+     "脸部修复：遮罩里没有要重画的地方（整张都是黑的）。检查遮罩是不是画反了（白色 = 重画），或者打开「反转遮罩」；用“自动找脸”时说明这一段没找到脸。"),
+    (r"canvas mask size does not match|pixel mask size mismatch|facefix mask size mismatch|video mask shape does not match|invalid mask dimensions|invalid RGB mask dimensions",
+     "遮罩和底片对不上：尺寸或长度不一样。遮罩要和参考视频（或底图）同样的宽高；用视频遮罩时要和参考视频一样长。"),
+    (r"facefix canvas dimensions must be|mask pixel dimensions must be positive multiples",
+     "底片的宽高不合要求（要是 32 的整数倍）。换一个分辨率，或者把底片裁成常见尺寸再试。"),
+    (r"--facefix cannot be combined with --remake",
+     "脸部修复不能和 Viggle Remake 一起用。先用 Remake 出片，再把成片当参考视频、换回别的采样预设来修脸。"),
+    (r"--facefix cannot be combined with --first-frame",
+     "脸部修复不能和首帧、尾帧、关键帧一起用。去掉首尾帧再试。"),
+    (r"denoise must be in \(0, 1\]|values < 1\.0 require --canvas",
+     "重画强度要在 0 到 1 之间，而且只有开了局部重绘才能调低。"),
+    (r"encode_canvas: invalid canvas dimensions",
+     "底片读不出尺寸：文件可能坏了。把参考视频（或底图）重新放一次。"),
+    # ---- 新版 tela：Viggle Remake
+    (r"remake mode requires a guide video",
+     "Viggle Remake 要有一段参考视频当画布。在中间放一段参考视频。"),
+    (r"remake mode supports at most one guide video",
+     "Viggle Remake 只能用一段参考视频。把左边「附加参考视频」里的去掉。"),
+    (r"remake mode requires at least one reference image",
+     "Viggle Remake 至少要一张人物图，或者挂一个 RefMod 当角色表。"),
+    (r"remake mode requires video generation|guide video requires video generation|--pins requires video generation",
+     "时长太短了（至少 5 帧）。把时长调长一点。"),
+    (r"remake mode requires an explicit --checkpoint",
+     "Viggle Remake 没有指定主模型。在「模型」里选一个主模型。"),
+    # ---- 新版 tela：多段参考视频 / 分窗口 / 采样器
+    (r"multi-video rendering does not support",
+     "放了多段参考视频时，这个参考读取方式用不了。把「设置 → 额外启动参数」里的 --ref-tokens / --ref-mask 去掉。"),
+    (r"is not supported with blended windowing",
+     "这个采样器不能配“平均 / 预热”的窗口衔接。把「长视频分窗口 → 窗口衔接」改成「接续」，或者换成 euler、lcm、euler_ancestral。"),
+    (r"keyframe-until > 0 with keyframes is not supported with windowed",
+     "开了长视频分窗口时，这个预设的关键帧设置用不了（Viggle Remake 配关键帧时会遇到）。把分窗口关掉，或者把窗口帧数调到比片段长。"),
+    (r"non-uniform sparse guide dropping is not supported with windowed",
+     "开了长视频分窗口时，这种参考读取方式用不了。把「设置 → 额外启动参数」里的 --ref-tokens 去掉，或者关掉分窗口。"),
+    (r"does not support --dwd-adapter",
+     "分窗口生成不能配 DWD 适配器。把「设置 → 额外启动参数」里的 --dwd-adapter 去掉，或者关掉分窗口。"),
+    (r"all context windows must have identical|context window span out of bounds",
+     "分窗口的参数不合适，各段长度对不齐。把窗口帧数、重叠帧数改回默认的 141 / 39 再试。"),
+    (r"does not accept a :w<spec> window-scope|window-scope",
+     "“只用于哪几个窗口”写错了，或者用在了不支持的素材上。写法是 0、0-2、0,2（从 0 数起），而且要先打开长视频分窗口。"),
+    # ---- 新版 tela：RefMod
+    (r"cannot resolve \$TELA_MODELS/refmods|invalid refmod path|refmod path is empty",
+     "找不到这个 RefMod 文件。它应该在模型目录的 refmods 文件夹里；在右边「RefMod」里去掉它，或者重新做一个。"),
+    (r"missing RefMod metadata|cannot infer RefMod kind|unsupported RefMod bundle|RefMod bundle must contain",
+     "这个 RefMod 文件 tela 读不了：格式不认识，或者是别的工具用更新的格式做的。换一个，或者用「人物图存成 RefMod」重新做。"),
+    (r"refmod.*strength must be in|refmod.*copies must be in|wanted <name\|path>\[:strength",
+     "RefMod 的强度或重复次数超出范围（强度 0–1，重复 1–10）。在右边把它调回来。"),
+    (r"image RefMod must have T == 1|audio RefMod does not accept",
+     "这个 RefMod 的类型和用法对不上（比如把视频、声音的 RefMod 当成图片用）。换一个图片做的 RefMod。"),
+    (r"refmod: at least one --ref|refmod: at most 256",
+     "做 RefMod 至少要一张参考图，最多 256 张。"),
+    # ---- 新版 tela：精度 / 显存
+    (r"text must be one of auto int8 int4",
+     "文本编码器精度选了 tela 不认识的值。在「设置 → 文本编码器精度」里改回「自动」。"),
+    (r"quant.*unknown part|wanted <part>=<type>",
+     "「设置 → 额外启动参数」里的 --quant 写法不对，应该是 部件=精度（比如 text=int8）。改掉或删掉它。"),
     # ---- 声音
+    (r"forced audio takes a single soundtrack",
+     "放了多段音频参考时，声音不能选「原片声音」。把「更多设置 → 声音」改成「生成」，或者只留一段音频。"),
+    (r"forced audio with multiple guide videos",
+     "有多段参考视频时，「原片声音」不知道该用哪一段的。把声音改成「生成」，或者单独放一段音频参考。"),
+    (r"legacy POST /render is disabled",
+     "这一版 tela 默认关掉了工作台用的接口。请把工作台更新到最新版；如果在「设置 → 附加参数」里写了 --allow-legacy-render off，请去掉。"),
     (r"needs the clip's sound \(forced audio\)",
      "声音选的是「原片声音」，但这次没有参考视频，或者参考视频本身没有声音。把「更多设置 → 声音」改成「生成」或「无声」，或者放一段带声音的参考视频。"),
     (r"render_windowed audio_forced requires populated clean_audio",
@@ -103,6 +178,7 @@ _TABLE = [
      "这个 LoRA 和当前主模型的格式配不上（它要求 int8 / bf16 的主模型）。换成 int8 版主模型，或者先去掉这个 LoRA。"),
     (r"lora_alpha|lora: |lora branch|swap_row_halves",
      "有一个 LoRA 文件有问题，或者不是给 H3 用的。把最近加的 LoRA 去掉再试。"),
+    (r"(?:([^\\/|:]+\.safetensors): )?\S+ has shape \[[^\]]*\], expected \[", _shape),
     (r"shape mismatch|tensor shape mismatch|unexpected tensor|unexpected dtype|unsupported rank|unsupported dtype|tensor count mismatch",
      "有模型或 LoRA 文件和当前主模型对不上：不是给 H3 这个模型用的，或者版本不配套。先去掉最近加的 LoRA；还报错就换回原来的主模型。"),
     (r"unexpected short read|bytes, expected|byte count mismatch|read failed|failed reading",
@@ -168,7 +244,7 @@ def explain(text):
         # 英文报错后面跟着工作台加的中文补充（用句号隔开）：只翻前半段，补充照旧接在后面
         zh, raw = explain(t[:c.start()].rstrip(" 。"))
         return zh + t[c.start():], raw
-    if c and not re.search(r"[A-Za-z]{4,}", t[:c.start()]):   # 中文开头：工作台自己写的报错，原样
+    if len(_CJK.findall(t[:24])) >= 3:                    # 开头就是中文（“tela 启动失败：…”“截取视频失败：…”）：工作台自己写的，原样
         return t, ""
     for rx, msg in _RULES:
         m = rx.search(t)
@@ -178,3 +254,14 @@ def explain(text):
             except Exception:
                 break
     return "tela 报了一个工作台还不认识的错。可以把下面的原文和右上角「日志」发给作者。", t
+
+
+def explain_tail(lines):
+    """tela 退出前的最后几行日志里，从后往前找第一条认得出的报错。(中文, 原文)；都认不出就拿最后一条像报错的。"""
+    lines = [x.strip() for x in lines if x and x.strip()]
+    real = [x for x in lines if not re.search(r"^\[tela:perf\]|event=|_mib=|^cache |^text_encoder prefix", x)] or lines
+    for x in reversed(real):
+        zh, raw = explain(x)
+        if raw and "还不认识" not in zh:
+            return zh, raw
+    return explain(real[-1]) if real else ("", "")

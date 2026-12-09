@@ -57,6 +57,7 @@ Windows 10/11 64 位，NVIDIA 显卡。窗口用的是系统自带的 WebView2�
 本软件免费，仅限非商业使用。源码和新版本：https://github.com/FX-FeiHou/H3-tela-Studio
 包里带的第三方组件各按各的许可：
   tela 引擎    bin\\LICENSE-tela.txt（Sfumato Source-Available Community License）
+               引擎用到的第三方库见 bin\\THIRD_PARTY_NOTICES-tela.txt
   FFmpeg       ffmpeg\\LICENSE.txt（GPLv3），来源见 ffmpeg\\README.txt
   Python       python\\LICENSE.txt
   WebView2     desktop\\lib\\WebView2-LICENSE.txt
@@ -122,6 +123,8 @@ def main():
                 print(f"提示：{o.ffmpeg.parent / n} 不在，ffmpeg 的许可文件没带上")
     if (dest / "bin").is_dir():
         shutil.copy2(ROOT / "third_party" / "tela-LICENSE.txt", dest / "bin" / "LICENSE-tela.txt")
+        if (ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt").is_file():      # 0.5 以后的引擎带的第三方库声明
+            shutil.copy2(ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt", dest / "bin" / "THIRD_PARTY_NOTICES-tela.txt")
     wl = HERE / "launcher" / "webview2" / "WebView2-LICENSE.txt"
     if wl.is_file():
         shutil.copy2(wl, dest / "desktop" / "lib" / wl.name)

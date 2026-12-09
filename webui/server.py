@@ -56,6 +56,8 @@ DEFAULT_SETTINGS = {
     "preload_codecs": "auto",
     "extra_args": "",
     "notify": True,
+    "gpu_limit": "off",   # 新版 tela：GPU 占用上限（百分比），off = 不限
+    "text_quant": "auto", # 新版 tela：文本编码器用哪种精度的文件，auto = tela 自己挑
     "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
 }
@@ -252,7 +254,7 @@ def check_text_encoder(path):
     """(level, why)。ok = 和 tela 认的那份同一种格式；maybe = 对得上大半但有差别，没验证过；no = 肯定用不了。"""
     try:
         st = Path(path).stat()
-        key = (str(path), st.st_size, st.st_mtime)
+        key = (str(path), st.st_size, st.st_mtime, tela_caps()["new"])
     except OSError:
         return "no", "文件读不了"
     if key in _HEAD_CACHE:
@@ -271,9 +273,16 @@ def check_text_encoder(path):
         dts = {v.get("dtype") for v in h.values() if isinstance(v, dict)}
         if n != 50:
             res = ("no", f"这是 {n} 层的模型。H3 要的是 Qwen3-VL 32B（50 层），小一号的 4B、8B 或别的型号都不行" if n else "里面没有语言模型的权重，不是文本编码器")
+        elif tela_caps()["new"] and (h.get("model.layers.0.self_attn.q_proj.weight") or {}).get("shape") != [8192, 5120]:
+            if re.search(r"minimax_h3_(int4|nvfp4_awq)\.safetensors$", Path(path).name, re.I):
+                res = ("ok", "")                         # tela 文档点名支持的两个 4 位文件
+            else:
+                res = ("maybe", "这是 4 位一类的再压缩版。tela 文档只写了支持 qwen3vl_32b_minimax_h3_int4 和 qwen3vl_32b_minimax_h3_nvfp4_awq 这两个文件，别的版本没提，能不能加载不确定")
         elif "I8" not in dts:
             prec = "fp8" if "F8_E4M3" in dts else "bf16 / fp16"
             res = ("no", f"精度是 {prec}。tela 只能加载 int8 convrot 版")
+        elif (h.get("model.layers.0.self_attn.q_proj.weight") or {}).get("shape") != [8192, 5120]:
+            res = ("no", "这是再压缩过的版本（比如 w4a8、int4），里面的权重排法和官方 int8 版不一样，tela 加载不了")
         elif "minimax_h3_te" not in meta:
             res = ("maybe", "层数和精度对得上，但文件里没有 H3 文本编码器的标记，tela 能不能加载没验证过")
         elif any(k.endswith("embed_tokens.weight_scale") for k in h):
@@ -328,7 +337,8 @@ def _mkjunction(target: Path, link: Path):
 def tela_opts():
     """会影响 tela 启动参数的设置；变了就要重新加载。"""
     te = str(SETTINGS.get("text_encoder") or "")
-    return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""))
+    return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
+            str(SETTINGS.get("gpu_limit") or "off"), str(SETTINGS.get("text_quant") or "auto"))
 
 
 def _hardlink(src, dst):
@@ -361,7 +371,7 @@ def tela_models():
     sh = m / "_h3tela_shadow" / tag
     try:
         sh.mkdir(parents=True, exist_ok=True)
-        for sub in ("diffusion_models", "loras") + (() if te_src else ("text_encoders",)) + (() if vae_src else ("vae",)):
+        for sub in ("diffusion_models", "loras", "refmods") + (() if te_src else ("text_encoders",)) + (() if vae_src else ("vae",)):
             if (m / sub).is_dir():
                 _mkjunction(m / sub, sh / sub)
         if te_src:
@@ -532,6 +542,15 @@ def ascii_path(path):
     return str(Path(link, *rest)) if link else s
 
 
+# 素材路径后面可以跟的小尾巴：大小（:0.5mp、:512x512）、只用于哪几个窗口（:w0、:w0-2）、遮罩的处理（:invert、:grow=8、:feather=12）
+REF_SUFFIX = re.compile(r"(?::(?:[\dx.]+(?:mp)?|w[\d,\-]+|invert|inv|grow=\d+|feather=\d+))+$", re.I)
+
+
+def ref_base(p):
+    """去掉小尾巴，剩下文件本身的路径。"""
+    return REF_SUFFIX.sub("", str(p))
+
+
 def tela_paths(o):
     """发给 tela 的请求里，所有带中文的绝对路径（素材、输出位置，可以带 :0.5mp 这类后缀）都换成纯英文的。不改原对象。"""
     if isinstance(o, dict):
@@ -539,7 +558,7 @@ def tela_paths(o):
     if isinstance(o, list):
         return [tela_paths(v) for v in o]
     if isinstance(o, str) and not _is_ascii(o) and "\n" not in o and re.match(r"^[A-Za-z]:[\\/]", o):
-        m = re.search(r":[\dx.]+(mp)?$", o, re.I)
+        m = REF_SUFFIX.search(o)
         base, suffix = (o[:m.start()], o[m.start():]) if m else (o, "")
         return ascii_path(base) + suffix
     return o
@@ -548,6 +567,32 @@ def tela_paths(o):
 def tela_exe():
     d = (SETTINGS.get("tela_exe") or "").strip().strip('"')
     return str(Path(d)) if d else str(OWN_TELA)
+
+
+_TELA_CAPS = {}
+
+
+def tela_caps():
+    """这份 tela 会什么。直接看程序文件里有没有对应的文字，所以新旧引擎都能判断：
+    legacy_flag  新版默认关掉了 POST /render，要加 --allow-legacy-render 才能用（旧版没有这个参数，加了反而报错）
+    multi_audio  能不能一次放多段音频参考（<Audio 1..N>）"""
+    exe = Path(tela_exe())
+    try:
+        st = exe.stat()
+        key = (str(exe), st.st_mtime, st.st_size)
+    except OSError:
+        return {"legacy_flag": False, "multi_audio": False, "new": False}
+    if key not in _TELA_CAPS:
+        blob = b""
+        for n in (exe.name, "tela.dll", "h3.dll"):
+            try:
+                blob += (exe.parent / n).read_bytes()
+            except OSError:
+                pass
+        _TELA_CAPS.clear()
+        _TELA_CAPS[key] = {"legacy_flag": b"allow-legacy-render" in blob, "multi_audio": b"multiple voice refs" in blob,
+                           "new": b"allow-legacy-render" in blob}   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+    return _TELA_CAPS[key]
 
 
 def app_version():
@@ -841,6 +886,148 @@ def bad_msg(path):
 _PRUNED = {}
 
 
+def ckpt_unreadable(path):
+    """这个主模型 tela 读不了吗。新版 tela 多认了几种：自家的 INT4 / NVFP4、Viggle Remake，这几种不按“有没有剪枝”拦。"""
+    if tela_caps()["new"] and re.search(r"int4|nvfp4|w4a\d|remake", Path(path).name, re.I):
+        return False
+    return not is_pruned(path)
+
+
+def refmod_dir():
+    return models_dir() / "refmods"
+
+
+def list_refmods():
+    d = refmod_dir()
+    if not d.is_dir():
+        return []
+    return [{"name": f.stem, "kb": round(f.stat().st_size / 1024)} for f in sorted(d.glob("*.safetensors"), key=lambda x: x.name.lower())]
+
+
+def build_refmod(name, refs, size="1.0mp", concept="", description=""):
+    """把几张参考图存成一个 RefMod（tela refmod）：以后直接挂上去用，不用每次再编码。"""
+    if not tela_caps()["new"]:
+        raise RuntimeError("现在这份 tela 还没有 RefMod 功能")
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,48}", name or ""):
+        raise RuntimeError("名字只能用英文字母、数字、下划线和短横线，最长 48 个字")
+    refs = [str(r) for r in refs or [] if r and Path(str(r)).is_file()]
+    if not refs:
+        raise RuntimeError("没有可以用的参考图")
+    if not re.fullmatch(r"[\d.]+mp", size or ""):
+        size = "1.0mp"
+    refmod_dir().mkdir(parents=True, exist_ok=True)
+    cmd = [tela_exe(), "refmod"]
+    for r in refs:
+        cmd += ["--ref", f"{ascii_path(r)}:{size}"]
+    cmd += ["-o", name, "--models", str(models_dir())]
+    if concept in ("character", "object", "style", "scene"):
+        cmd += ["--concept", concept]
+    if description.strip():
+        cmd += ["--description", description.strip()[:300]]
+    log(f"制作 RefMod：{name}（{len(refs)} 张图，{size}）")
+    r = run(cmd, timeout=900)
+    out = refmod_dir() / f"{name}.safetensors"
+    if r.returncode != 0 or not out.is_file():
+        tail = ((r.stderr or b"") + (r.stdout or b"")).decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise RuntimeError("RefMod 没做成：" + (" / ".join(tail) or f"tela 退出码 {r.returncode}"))
+    log(f"RefMod 已保存：{out.name}（{round(out.stat().st_size / 1024)} KB）")
+    return {"name": name, "kb": round(out.stat().st_size / 1024)}
+
+
+FIX_PROMPT = "脸部清晰自然：眼睛有神，嘴唇、牙齿和皮肤纹理细腻真实，五官、脸型和发际线{who}，表情、口型和视线保持原样不变，真实画质。"
+
+
+def make_fix_job(src):
+    """给一条成片修脸（FaceFix）：成片当底片，逐帧找脸做遮罩，只把脸那一块放大高清重画再贴回去。
+    原来的人物图照样当参考，主模型、LoRA、采样参数沿用那一条的；声音沿用成片的。返回新任务，失败抛 RuntimeError。"""
+    if not tela_caps()["new"]:
+        raise RuntimeError("现在这份 tela 还没有 FaceFix，要 0.5 以后的引擎")
+    out = str(src.get("out") or "")
+    if src.get("status") != "done" or not out or not Path(out).is_file():
+        raise RuntimeError("这条成片不在了，修不了")
+    still = kind_of(out) == "image"
+    req0 = src.get("request") or {}
+    pics = []
+    for r in req0.get("refs") or []:
+        b = ref_base(r)
+        if kind_of(b) == "image" and Path(b).is_file() and b not in pics:
+            pics.append(b)
+    who = "和 " + "、".join(f"<Picture {i + 1}>" for i in range(len(pics))) + " 里的人完全一致" if pics else "保持不变"
+    req = {"prompt": FIX_PROMPT.format(who=who), "seed": -1}
+    if pics:
+        req["refs"] = pics
+    for k in ("sampler", "cfg", "steps", "prompt_neg"):
+        if req0.get(k) not in (None, ""):
+            req[k] = req0[k]
+    opts = [o for o in req0.get("options") or [] if re.match(r"(knots|shift)=", str(o))]
+    if opts:
+        req["options"] = opts
+    trim, cut = None, None
+    if still:
+        req["frames"] = 1
+    else:
+        meta = probe(out)
+        dur = float(meta.get("duration") or 0)
+        n = max(5, round(dur * 24))
+        need = n + (5 - n % 17 + 17) % 17                 # tela 的帧数是 17k+5：底片末尾用最后一帧补够，出片后再裁回原长
+        req["frames"] = need
+        req["audio"] = "forced" if meta.get("audio") else "none"
+        trim = {"path": out, "start": 0, "end": dur, "need": need / 24}
+        if need > n:
+            cut = round(dur, 3)
+    return {"id": uuid.uuid4().hex, "tab": src.get("tab") or "ref", "status": "queued", "request": req, "trim": trim, "cut": cut,
+            "expand": False, "profile": src.get("profile") or {}, "form": src.get("form"), "created_at": time.time(),
+            "inpaint": {"mode": "face", "canvas": out if still else "", "grow": 8, "feather": 12, "denoise": 0.65, "facefix": True},
+            "fix_of": src.get("id"), "thumb": src.get("poster")}
+
+
+def apply_inpaint(job, req, inp, canvas, trim):
+    """局部重绘：canvas 是底片（截好的参考视频或底图），遮罩里白色的地方重画、黑色的保留。"""
+    jid = job["id"]
+    still = kind_of(str(canvas)) == "image"
+    if inp.get("mode") == "face":
+        import face_blur
+        job["stage"] = "找脸做遮罩"
+        log("局部重绘：逐帧找脸，做脸部遮罩…")
+        out = CACHE / f"mask_{time.strftime('%Y%m%d_%H%M%S')}_{jid[:6]}{'.png' if still else '.mp4'}"
+        mask, st = face_blur.face_mask(canvas, out, probe(canvas), log)
+        if not mask:
+            raise RuntimeError("局部重绘：这一段里没有找到脸，做不出脸部遮罩。可以改成自己上传遮罩")
+        log(f"局部重绘：{st['found']}/{st['frames']} 帧有脸")
+    else:
+        mask = str(inp.get("mask") or "")
+        if not mask or not Path(mask).is_file():
+            raise RuntimeError("局部重绘：遮罩文件不存在")
+        if kind_of(mask) == "video" and trim and trim.get("path"):
+            mask = trim_video(mask, trim["start"], trim["end"], "m" + jid, trim.get("need"))   # 遮罩视频和底片截同一段
+    if job.get("cancel"):
+        raise RuntimeError("已取消")
+
+    def num(v, lo, hi, d):
+        try:
+            return max(lo, min(hi, float(v)))
+        except (TypeError, ValueError):
+            return d
+    sfx = ":invert" if inp.get("invert") and inp.get("mode") != "face" else ""
+    grow, feather = int(num(inp.get("grow"), 0, 256, 0)), int(num(inp.get("feather"), 0, 256, 0))
+    sfx += (f":grow={grow}" if grow else "") + (f":feather={feather}" if feather else "")
+    den = num(inp.get("denoise"), 0.05, 1.0, 1.0)
+    opts = [o for o in (req.get("options") or []) if not re.match(r"(canvas|mask|denoise|facefix)=", str(o))]
+    opts += [f"canvas={ascii_path(canvas)}", f"mask={ascii_path(mask)}{sfx}"]
+    if den < 0.999:
+        opts.append(f"denoise={den:g}")
+    if inp.get("facefix"):
+        opts.append("facefix=on")
+    req["options"] = opts
+    req["refs"] = [r for r in req.get("refs") or [] if ref_base(r) != str(canvas)]
+    if not req["refs"]:
+        req.pop("refs")
+    if req.get("audio") == "forced":                     # “原片声音”：直接沿用底片自己的声音
+        req["audio"] = str(canvas) if (not still and probe(canvas).get("audio")) else "generate"
+    log(f"局部重绘：重画强度 {den:g}" + (f"，遮罩外扩 {grow}px" if grow else "") + (f"，羽化 {feather}px" if feather else "") + ("，只高清重画遮罩那一块" if inp.get("facefix") else ""))
+    return req
+
+
 def is_pruned(path):
     """tela 的加载器只认剪枝版：文件里要有 adaln_t_table（时间步查表）。只读文件头，结果按修改时间缓存。
     读不出来时返回 True，不乱拦。"""
@@ -869,7 +1056,7 @@ def scan_models():
             low = rel.lower()
             if not any(k in low for k in ("h3", "minimax", "viggle", "dasiwa")) or "music3" in low:
                 continue
-            ckpts.append({"path": str(p), "name": p.name, "rel": rel, "gb": round(p.stat().st_size / 2**30, 1), "bad": p.name in bad or not is_pruned(p)})
+            ckpts.append({"path": str(p), "name": p.name, "rel": rel, "gb": round(p.stat().st_size / 2**30, 1), "bad": p.name in bad or ckpt_unreadable(p)})
     loras = []
     lr = m / "loras"
     if lr.is_dir():
@@ -1036,6 +1223,16 @@ class TelaServe:
                 cmd += ["--vram-budget", SETTINGS["vram_budget"]]
             if SETTINGS.get("preload_codecs", "auto") in ("on", "off"):
                 cmd += ["--preload-codecs", SETTINGS["preload_codecs"]]
+            if tela_caps()["legacy_flag"]:
+                cmd += ["--allow-legacy-render"]                # 新版 tela 默认不开 /render
+            if tela_caps()["new"]:
+                if re.fullmatch(r"\d{2,3}", self.opts[4]):
+                    cmd += ["--gpu-limit", self.opts[4]]
+                if self.opts[5] in ("int8", "w4a8", "nvfp4a8"):
+                    cmd += ["--quant", f"text={self.opts[5]}"]
+                te_pick = models_dir() / "text_encoders" / self.opts[0] if self.opts[0] else None
+                if te_pick and te_pick.is_file():
+                    cmd += ["--text-encoder", ascii_path(te_pick)]   # 自选的文本编码器直接指给 tela，格式由它自己认
             extra = (SETTINGS.get("extra_args") or "").split()
             cmd += extra + ["--listen", f"127.0.0.1:{SETTINGS['tela_port']}"]
             self._push("$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
@@ -1064,7 +1261,7 @@ class TelaServe:
                         mark_bad(checkpoint)
                         self.error = bad_msg(checkpoint)
                     else:
-                        zh, raw = tela_errors.explain(" | ".join(tail))
+                        zh, raw = tela_errors.explain_tail(list(self.log)[-8:])
                         self.error = tela_fail_hint(tail) or (f"tela 启动失败：{zh}" + (f"（原文：{raw[-300:]}）" if raw else ""))
                 return False
             if self.fetch_health().get("ready"):
@@ -1449,7 +1646,7 @@ def _expand_prompt(tab, req, look="", scene_from_card=None, env=""):
     text = (req.get("prompt") or "").strip()
     if tab != "ref" or not text or SIX_RE.search(text):
         return None
-    kinds = [kind_of(str(r).rsplit(":", 1)[0] if re.search(r":[\dx.]+(mp)?$", str(r), re.I) else str(r)) for r in req.get("refs") or []]
+    kinds = [kind_of(ref_base(r)) for r in req.get("refs") or []]
     npic, nvid = kinds.count("image"), kinds.count("video")
     if not npic or not nvid:
         return None
@@ -1642,13 +1839,35 @@ def run_job(job):
             if job.get("cancel"):
                 raise RuntimeError("已取消")
         req["refs"] = [new if r == trim["path"] else r for r in req.get("refs", [])]
+        if not req["refs"]:
+            req.pop("refs")
+    inp = job.get("inpaint") if tela_caps()["new"] and isinstance(job.get("inpaint"), dict) else None
+    if inp:
+        canvas = new if (trim and trim.get("path")) else str(inp.get("canvas") or "")
+        if not canvas or not Path(canvas).is_file():
+            raise RuntimeError("局部重绘：没有底片可以改")
+        req = apply_inpaint(job, req, inp, canvas, trim)
+    if tela_caps()["new"]:
+        have = {x["name"] for x in list_refmods()}
+        for rm in job.get("refmods") or []:
+            nm = str(rm.get("name") or "")
+            if nm not in have:
+                raise RuntimeError(f"RefMod 不在了：{nm}。在右边「RefMod」里去掉它，或重新做一个")
+            try:
+                st, cp = max(0.0, min(1.0, float(rm.get("strength", 1)))), max(1, min(10, int(rm.get("copies", 1))))
+            except (TypeError, ValueError):
+                st, cp = 1.0, 1
+            req.setdefault("options", [])
+            # 名字带中文的 RefMod 直接给文件路径（换成纯英文的），免得 tela 按名字找不到
+            tgt = nm if _is_ascii(nm) else ascii_path(refmod_dir() / f"{nm}.safetensors")
+            req["options"] = list(req["options"]) + [f"refmod={tgt}:{st:g}:{cp}"]
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
     if not TELA.alive() or TELA.profile != want or TELA.state != "ready" or getattr(TELA, "spark", "on") != spark_now or getattr(TELA, "opts", tela_opts()) != tela_opts():
         job["stage"] = "加载模型"
         log("加载模型 " + Path(prof["checkpoint"]).name + "".join(f" + {Path(l['file']).name}:{l['strength']}" for l in prof["loras"]))
-        if Path(prof["checkpoint"]).name in bad_ckpts() or not is_pruned(prof["checkpoint"]):
+        if Path(prof["checkpoint"]).name in bad_ckpts() or ckpt_unreadable(prof["checkpoint"]):
             raise RuntimeError(bad_msg(prof["checkpoint"]))
         if not TELA.start(prof["checkpoint"], prof["loras"]):
             te = tela_opts()[0]
@@ -1750,11 +1969,20 @@ def worker():
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
-                                       "created_at", "started_at", "render_started", "finished_at")}
+                                       "created_at", "started_at", "render_started", "finished_at", "fix_of")}
         rec["star"] = False
         with HIST_LOCK:
             HISTORY.insert(0, rec)
         save_history()
+        if job.get("autofix") and job["status"] == "done":
+            try:
+                fx = make_fix_job(rec)
+                with QUEUE_LOCK:
+                    QUEUE.insert(0, fx)                       # 紧接着修这一条，不排到别的任务后面
+                    QUEUE_LOCK.notify()
+                log(f"出片后自动修脸：{Path(rec.get('out') or '').name} 排进队列")
+            except Exception as e:
+                log(f"自动修脸没排上：{e}")
         try:
             chain_done(job)
         except Exception as e:
@@ -1885,6 +2113,8 @@ class Handler(BaseHTTPRequestHandler):
                                    "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
                                    "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
+        if path == "/api/refmods":
+            return self.send_json({"ok": True, "refmods": list_refmods(), "dir": str(refmod_dir())})
         if path == "/api/busy":
             return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
         if path == "/api/update":
@@ -1917,8 +2147,7 @@ class Handler(BaseHTTPRequestHandler):
         if TELA.alive() and TELA.state == "ready" and not CURRENT["job"]:
             TELA.fetch_health()
         if TELA.state in ("ready", "starting") and not TELA.alive():
-            tail = " | ".join(list(TELA.log)[-3:])
-            zh, raw = tela_errors.explain(tail)
+            zh, raw = tela_errors.explain_tail(list(TELA.log)[-8:])
             TELA.state, TELA.error = "error", "tela 自己退出了。" + (zh if raw and "还不认识" not in zh else "最常见的原因是显存或系统内存不够；具体看「日志」的最后几行")
         cur = CURRENT["job"]
         brief = None
@@ -1936,7 +2165,7 @@ class Handler(BaseHTTPRequestHandler):
         prof = TELA.profile
         return {
             "ok": True,
-            "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health,
+            "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health, "multi_audio": tela_caps()["multi_audio"], "new": tela_caps()["new"],
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
@@ -2120,12 +2349,15 @@ class Handler(BaseHTTPRequestHandler):
         if not prof.get("checkpoint") or not Path(prof["checkpoint"]).is_file():
             return self.send_json({"ok": False, "error": "主模型文件不存在"}, 400)
         for p in list(req.get("refs") or []) + [req.get("first_frame"), req.get("last_frame")]:
-            if p and not Path(p).is_file():
-                return self.send_json({"ok": False, "error": f"素材不存在：{Path(p).name}"}, 400)
+            if p and not Path(ref_base(p)).is_file():
+                return self.send_json({"ok": False, "error": f"素材不存在：{Path(ref_base(p)).name}"}, 400)
         job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
                "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
                "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None, "copy": bool(body.get("copy")),
+               "inpaint": body.get("inpaint") if isinstance(body.get("inpaint"), dict) else None,
+               "autofix": bool(body.get("autofix")),
+               "refmods": [x for x in (body.get("refmods") or []) if isinstance(x, dict) and x.get("name")][:8],
                "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None}
         with QUEUE_LOCK:
             QUEUE.append(job)
@@ -2193,6 +2425,37 @@ class Handler(BaseHTTPRequestHandler):
                 if not Path(x.get("path", "")).is_file():
                     missing.append(x.get("name") or Path(x.get("path", "")).name)
         return self.send_json({"ok": True, "meta": meta, "missing": missing})
+
+    def post_api_facefix(self):
+        """给历史里的一条成片修脸：排一个 FaceFix 任务。"""
+        jid = self.read_json().get("id")
+        with HIST_LOCK:
+            src = next((h for h in HISTORY if h.get("id") == jid), None)
+        if not src:
+            return self.send_json({"ok": False, "error": "找不到这条记录"}, 404)
+        try:
+            job = make_fix_job(src)
+        except RuntimeError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        with QUEUE_LOCK:
+            QUEUE.append(job)
+            QUEUE_LOCK.notify()
+            n = len(QUEUE) + (1 if CURRENT["job"] else 0)
+        log(f"收到修脸任务 {job['id'][:6]}：{Path(src['out']).name}" + (f"，排在第 {n} 个" if n > 1 else ""))
+        return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_refmods_build(self):
+        body = self.read_json()
+        if CURRENT["job"]:
+            return self.send_json({"ok": False, "error": "正在生成，等这一条跑完再做 RefMod"}, 409)
+        try:
+            rm = build_refmod(str(body.get("name") or "").strip(), body.get("refs"), str(body.get("size") or "1.0mp"),
+                              str(body.get("concept") or ""), str(body.get("description") or ""))
+        except subprocess.TimeoutExpired:
+            return self.send_json({"ok": False, "error": "RefMod 做了 15 分钟还没完，已放弃"}, 500)
+        except RuntimeError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        return self.send_json({"ok": True, "refmod": rm, "refmods": list_refmods()})
 
     def post_api_jobs_cancel(self):
         jid = self.read_json().get("id")
@@ -2303,7 +2566,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post_api_settings(self):
         body = self.read_json()
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file"):
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant"):
             if k in body:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)

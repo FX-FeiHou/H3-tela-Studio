@@ -79,6 +79,10 @@ const cutLen = v => { const { s, e } = trimOf(v); return Math.min(e - s, MAXF / 
 const lenLabel = len => `<b>${Math.min(len, MAXF / FPS).toFixed(1)} 秒</b> · ${Math.round(Math.min(len, MAXF / FPS) * FPS)} 帧`;
 const K6 = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';   // tela 默认预设里给 pika flex 配的 6 步
 const PIKA_FILE = 'pika_h3_flex_ref2va_v1_bf16.safetensors';
+const KREMAKE = '1.0,0.990476,0.965243,0.923077,0.8,0.631579,0.0';
+// 这几个采样器要记前几步的结果，分窗口时只能一段接一段（pin）
+const MULTISTEP = ['res_multistep', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'];
+const SAMPLERS_NEW = [['euler', 'euler'], ['lcm', 'lcm'], ['piflow', 'piflow'], ['euler_ancestral', 'euler_ancestral · 带随机'], ['res_multistep', 'res_multistep · 二阶'], ['dpmpp_2m', 'dpmpp_2m · 二阶'], ['dpmpp_2m_sde', 'dpmpp_2m_sde · 二阶带随机'], ['er_sde', 'er_sde · 细节和动感更强'], ['dpmpp_3m_sde', 'dpmpp_3m_sde · 三阶带随机']];
 const K8 = '1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0';
 const K25 = '1.0,0.986,0.972,0.957,0.940,0.923,0.905,0.885,0.864,0.842,0.818,0.792,0.765,0.735,0.702,0.667,0.628,0.585,0.538,0.486,0.429,0.364,0.290,0.207,0.111,0.0';
 const VRATIOS = [['9:16', 736, 1312], ['3:4', 832, 1120], ['1:1', 1024, 1024], ['4:3', 1120, 832], ['16:9', 1312, 736]];
@@ -108,13 +112,16 @@ const TABS = {
     slots: [
       { key: 'pics', label: '人物图', kind: 'image', multi: true, tip: '按顺序对应 <Picture 1>、<Picture 2>…，可放全身图 + 脸部特写' },
       { key: 'video', label: '参考视频', kind: 'video', tip: '动作来源，对应 <Video 1>。可以只截其中一段' },
-      { key: 'audio', label: '音频参考', kind: 'audio', optional: true, tip: '可选，单独提供一段声音' },
+      { key: 'vids', label: '附加参考视频', kind: 'video', optional: true, multi: true, max: 3, needNew: true, tip: '可选，最多 3 段，按顺序对应 <Video 2>、<Video 3>、<Video 4>。可以一段给动作、一段给场景和镜头；时长跟中间那段参考视频走' },
+      { key: 'mask', label: '重绘遮罩', kind: 'image', also: 'video', single: true, plain: '遮罩', needNew: true, show: s => (s.inp || {}).mode === 'mask', tip: '白色的地方重画，黑色的地方保留，灰色是过渡。放一张黑白 PNG，或一段和参考视频一样长的黑白视频' },
+      { key: 'audio', label: '音频参考', kind: 'audio', optional: true, multi: true, max: 3, tip: '可选，单独提供一段声音', tipMulti: '可选，最多 3 段。按顺序对应 <Audio 1>、<Audio 2>、<Audio 3>，可以给不同的人各配一个音色' },
     ],
     ckpt: /ref2va_pruned_int8/i, rec: /ref2va/i,
     presets: [
       { id: 'turbo8', name: '加速 LoRA', desc: '加一个加速 LoRA 少步数出片。默认 ref2v turbo 8 步；打开右上角的 pika 开关，就换成 pika flex LoRA 和它的 6 步 sigma。CFG 1.5：CFG 1 时人物替换容易照抄原片，代价是采样时间约翻倍。', sampler: 'euler', cfg: 1.5, knots: K8, loras: [TURBO_REF], pika: true },
       { id: 'default', name: 'tela 默认', desc: '不加预设 LoRA，步数和采样器由 tela 决定，CFG 1.5。', cfg: 1.5 },
       { id: 'std25', name: '标准 25 步', desc: 'Euler 25 步，不加速，CFG 1.5。质量稳，速度慢。', sampler: 'euler', cfg: 1.5, knots: K25 },
+      { id: 'remake', name: 'Viggle Remake', tag: '新', needNew: true, desc: 'Viggle Remake 换人：参考视频当画布，人物图当角色表，6 步，CFG 1。主模型用 viggle_remake 专用的，或者用普通底模再在下面挂一个 viggle_remake 的 LoRA，两种都行。', sampler: 'euler', cfg: 1, knots: KREMAKE, opts: ['remake=on', 'keyframe-until=0.9'] },
     ],
     ratioAuto: '0.92mp', ratioAutoName: '跟随', audio: [['forced', '原片声音'], ['generate', '生成'], ['none', '无声']], window: true, durationWhenNoGuide: true,
     ph: '描述要做什么。例：把 <Video 1> 里的人换成 <Picture 1> 里的人，保留原视频的动作、表情、镜头运动和光线，真实画质。',
@@ -169,6 +176,8 @@ const TABS = {
     name: '生图', short: '生图', icon: 'image',
     slots: [
       { key: 'pics', label: '参考图', kind: 'image', multi: true, optional: true, tip: '对应 <Picture 1>…；不放就是纯文生图' },
+      { key: 'canvas', label: '底图 · 局部重绘', kind: 'image', single: true, optional: true, plain: '底图', needNew: true, tip: '可选。放一张要改的图，只重画遮罩圈出来的地方，其余原样保留' },
+      { key: 'mask', label: '重绘遮罩', kind: 'image', single: true, plain: '遮罩', needNew: true, show: s => (s.assets.canvas || []).length && (s.inp || {}).mode !== 'face', tip: '白色的地方重画，黑色的地方保留，灰色是过渡。放一张黑白 PNG' },
     ],
     ckpt: /image_pruned/i, rec: /h3[-_]image/i,
     presets: [
@@ -264,7 +273,7 @@ function setPika(on, t = tab) {
   s.preset = pr.id; s.steps = '';
 }
 // 预设自己的步数（没有 knots 的“tela 默认”是 tela 自带的 6 步）
-const autoSteps = (t = tab) => { const k = knotsOf(t); return k ? k.split(',').length - 1 : 6; };
+const autoSteps = (t = tab) => { const k = knotsOf(t); return k ? k.split(',').length - 1 : (presetOf(t).steps || 6); };
 const stepsOf = (t = tab) => ST[t].steps !== '' && +ST[t].steps > 0 ? +ST[t].steps : autoSteps(t);
 // 手动步数对应的 sigma 表：和预设步数相同就用预设那张；否则按 shift 公式均匀生成（12 步以内 shift 6，更多步 shift 3，和 8 步 / 25 步两张预设表一致）
 function stepKnots(t = tab) {
@@ -288,12 +297,16 @@ function profileOf(t = tab) {
 const shortName = p => (p || '').split(/[\\/]/).pop().replace(/\.safetensors$/, '');
 
 // ================================================================== 素材
+// 一个素材槽最多放几个。音频参考要新版 tela 才能放多段，旧引擎只认一段
+const isNew = () => !!(STATUS.tela && STATUS.tela.new);      // 0.5 以后的 tela
+const slotMax = sl => (sl.needNew && !isNew()) ? 0 : !sl.multi ? 1 : sl.kind === 'audio' ? ((STATUS.tela && STATUS.tela.multi_audio) ? (sl.max || 1) : 1) : (sl.max || Infinity);
+const slotMulti = sl => !!sl.multi && slotMax(sl) > 1;
 function tokens(t = tab) {
   const s = ST[t], out = {};
-  let pi = 0, vi = 0;
+  let pi = 0, vi = 0, ai = 0;
   for (const sl of TABS[t].slots) {
-    out[sl.key] = s.assets[sl.key].map(x => sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
-      : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : '音频');
+    out[sl.key] = s.assets[sl.key].map(x => sl.plain ? sl.plain : sl.key === 'first' ? '首帧' : sl.key === 'last' ? '尾帧'
+      : x.kind === 'image' ? `Picture ${++pi}` : x.kind === 'video' ? `Video ${++vi}` : `Audio ${++ai}`);
   }
   return out;
 }
@@ -318,13 +331,17 @@ function renderAssets() {
     return;
   }
   const tk = tokens();
-  box.innerHTML = t.slots.filter(sl => sl.kind !== 'video').map(sl => {
+  box.innerHTML = t.slots.filter(sl => sl.key !== 'video' && slotMax(sl) > 0 && (!sl.show || sl.show(S()))).map(sl => {
     const items = s.assets[sl.key];
     const ups = UPLOADING[tab + ':' + sl.key] || [];
     const tkLabel = sl.kind === 'image' && !sl.single ? (items.length ? `&lt;${tk[sl.key][0]}&gt;${items.length > 1 ? '…' : ''}` : '&lt;Picture n&gt;')
-      : sl.kind === 'video' ? '&lt;Video 1&gt;' : '';
+      : sl.key === 'vids' ? '&lt;Video 2…&gt;' : sl.kind === 'video' ? '&lt;Video 1&gt;' : '';
     let body = '';
-    if (sl.kind === 'image' && sl.multi) {
+    if (sl.plain) {
+      const x = items[0];
+      body = x ? `<div class="alist" data-drop="${sl.key}"><div class="acard vref" title="${esc(x.name)}"><div class="ic pv">${x.kind === 'image' || x.poster ? `<img src="${fileUrl(x.poster || x.path)}" alt="">` : ic('video')}</div><div class="t"><b>${esc(x.name)}</b><span>${sl.plain}${x.kind === 'video' && x.meta && x.meta.duration ? ' · ' + secs(x.meta.duration) : ''}</span></div><button class="mini-x" data-rm="${sl.key}:0">${ic('x', 's')}</button></div></div>`
+        : ups.length ? `<div class="drop" style="min-height:72px"><b>上传中 ${ups[0].pct}%</b></div>` : dropHtml(sl, true);
+    } else if (sl.kind === 'image' && sl.multi) {
       if (!items.length && !ups.length) body = dropHtml(sl);
       else body = `<div class="thumbs" data-drop="${sl.key}">` + items.map((x, i) => `
           <div class="th" draggable="true" data-th="${sl.key}:${i}" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入标签 · 拖动调整顺序 · 把图片拖到这张上是替换">
@@ -339,17 +356,25 @@ function renderAssets() {
           <div class="nm" style="padding-bottom:10px">${esc(x.name)}${x.meta && x.meta.width ? ` · ${x.meta.width}×${x.meta.height}` : ''}</div></div>`
         : ups.length ? `<div class="drop">${ups[0].pct}%</div>` : dropHtml(sl);
     } else if (sl.kind === 'video') {
-      const x = items[0];
-      body = x ? videoCard(x, sl) : ups.length ? `<div class="drop"><b>上传中 ${ups[0].pct}%</b></div>` : dropHtml(sl);
+      const max = slotMax(sl), shown = items.slice(0, max), room = max - shown.length - ups.length;
+      body = !shown.length && !ups.length ? dropHtml(sl, true) : `<div class="alist" data-drop="${sl.key}">` + shown.map((x, i) => `
+          <div class="acard vref" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入 &lt;${esc(tk[sl.key][i])}&gt;"><div class="ic pv">${x.poster ? `<img src="${fileUrl(x.poster)}" alt="">` : ic('video')}</div>
+            <div class="t"><b>${esc(x.name)}</b><span><i class="atk">${esc(tk[sl.key][i])}</i>${x.meta && x.meta.duration ? secs(x.meta.duration) : '视频'}</span>
+              <div class="vopt"><select class="mini-sel" data-vmp="${i}" title="这段视频读进来的大小。只借场景和镜头时用小的就够，更快更省显存">${[['', '原大小'], ['0.5mp', '0.5 MP'], ['0.23mp', '0.23 MP']].map(([v, n]) => `<option value="${v}" ${(x.mp || '') === v ? 'selected' : ''}>${n}</option>`).join('')}</select>${s.winOn ? `<input class="mini-inp" data-vwin="${i}" value="${esc(x.win || '')}" placeholder="所有窗口" title="只在这几个窗口里用它，从 0 数起。写法：0、0-2、0,2。留空 = 所有窗口都用">` : ''}</div></div>
+            <button class="mini-x" data-rm="${sl.key}:${i}">${ic('x', 's')}</button></div>`).join('')
+        + ups.map(u => `<div class="acard up"><div class="ic">${ic('video')}</div><div class="t"><b>上传中 ${u.pct}%</b></div></div>`).join('')
+        + (room > 0 ? `<button class="aadd" data-add="${sl.key}" title="再加一段参考视频">${ic('plus', 's')}再加一段 · 还能放 ${room} 段</button>` : '') + '</div>';
     } else {
-      const x = items[0];
-      body = x ? `<div class="acard"><div class="ic">${ic('music')}</div><div class="t"><b>${esc(x.name)}</b><span>${x.meta && x.meta.duration ? secs(x.meta.duration) : '音频'}</span></div>
-          <button class="mini-x" data-play="${esc(x.path)}" title="试听">${ic('play', 's')}</button><button class="mini-x" data-rm="${sl.key}:0">${ic('x', 's')}</button></div>`
-        : ups.length ? `<div class="drop">${ups[0].pct}%</div>` : dropHtml(sl, true);
+      const max = slotMax(sl), shown = items.slice(0, max), room = max - shown.length - ups.length;
+      body = !shown.length && !ups.length ? dropHtml(sl, true) : `<div class="alist" data-drop="${sl.key}">` + shown.map((x, i) => `
+          <div class="acard" data-ins="${esc(tk[sl.key][i])}" title="${esc(x.name)} · 点击插入 &lt;${esc(tk[sl.key][i])}&gt;"><div class="ic">${ic('music')}</div><div class="t"><b>${esc(x.name)}</b><span>${max > 1 ? `<i class="atk">${esc(tk[sl.key][i])}</i>` : ''}${x.meta && x.meta.duration ? secs(x.meta.duration) : '音频'}</span></div>
+          <button class="mini-x" data-play="${esc(x.path)}" title="试听">${ic('play', 's')}</button><button class="mini-x" data-rm="${sl.key}:${i}">${ic('x', 's')}</button></div>`).join('')
+        + ups.map(u => `<div class="acard up"><div class="ic">${ic('music')}</div><div class="t"><b>上传中 ${u.pct}%</b></div></div>`).join('')
+        + (room > 0 ? `<button class="aadd" data-add="${sl.key}" title="再加一段音频参考">${ic('plus', 's')}再加一段 · 还能放 ${room} 段</button>` : '') + '</div>';
     }
     return `<div class="slot"><div class="slot-head"><span class="name">${sl.label}</span>${sl.optional ? '<span class="opt">可选</span>' : ''}
       <span class="grow"></span>${tkLabel ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${body}
-      ${sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(sl.tip)}</div>` : ''}</div>`;
+      ${sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(slotMulti(sl) && sl.tipMulti || sl.tip)}</div>` : ''}</div>`;
   }).join('') + (tab === 'ref' ? `<div class="slot"><div class="slot-head"><span class="name">分镜 md</span><span class="opt">可选</span></div>
       ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
           <button class="mini-x" data-mdre="1" title="重新读取：md 文件在外面改过之后点一下">${ic('redo', 's')}</button><button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
@@ -357,7 +382,22 @@ function renderAssets() {
       <div class="tip">可选。按 md 里每个分镜块的时间段和提示词逐块生成，点「生成」才开始。</div></div>` : '');
   // 参考视频在中间上传：这里只负责把上传进度同步过去
   if (tab === 'ref') { const u = (UPLOADING['ref:video'] || [])[0], el = $('#gUp'); if (u && !el) renderStage(); else if (u && el) el.textContent = u.pct + '%'; }
+  fitCast();
 }
+// 素材栏放不下时，一级一级把参考图缩小（一行 2 张 → 3 → 收起说明 → 4 → 5），还放不下才出滚动条
+const CAST_FIT = [[2, 0], [3, 0], [3, 1], [4, 1], [5, 1]];
+function fitCast() {
+  const box = $('#assets'); if (!box) return;
+  const top = box.scrollTop;
+  for (const [c, tight] of CAST_FIT) {
+    box.dataset.tc = c; box.classList.toggle('tight', !!tight);
+    if (box.scrollHeight <= box.clientHeight + 1) break;
+  }
+  box.scrollTop = top;
+}
+let _fc; const fitCastSoon = () => { cancelAnimationFrame(_fc); _fc = requestAnimationFrame(fitCast); };
+addEventListener('resize', fitCastSoon);
+addEventListener('DOMContentLoaded', () => { try { new ResizeObserver(fitCastSoon).observe($('#assets')); } catch (e) { } });
 // 中间的参考视频：没有就是一个上传区，有了就是播放器 + 下面的截取时间轴
 function guidePane(x, sl, note) {
   const up = (UPLOADING['ref:video'] || [])[0];
@@ -464,7 +504,7 @@ let pickTarget = null;
 function pick(slot) {
   const sl = TABS[tab].slots.find(x => x.key === slot); if (!sl) return;
   pickTarget = slot;
-  const p = $('#picker'); p.accept = ACCEPT[sl.kind]; p.multiple = !!sl.multi; p.value = ''; p.click();
+  const p = $('#picker'); p.accept = ACCEPT[sl.kind] + (sl.also ? ',' + ACCEPT[sl.also] : ''); p.multiple = slotMulti(sl); p.value = ''; p.click();
 }
 function upload(file, onpct) {
   return new Promise((res, rej) => {
@@ -480,11 +520,16 @@ async function addFiles(slot, files, t = tab, at = null) {
   const sl = TABS[t].slots.find(x => x.key === slot); if (!sl) return;
   files = files.filter(f => {
     const k = (f.type || '').split('/')[0];
-    if (k !== sl.kind) { toast(`${sl.label}只能放${{ image: '图片', video: '视频', audio: '音频' }[sl.kind]}：${f.name}`, 'err'); return false; }
+    if (k !== sl.kind && k !== sl.also) { toast(`${sl.label}只能放${{ image: '图片', video: '视频', audio: '音频' }[sl.kind]}：${f.name}`, 'err'); return false; }
     return true;
   });
-  if (!sl.multi) files = files.slice(0, 1);
   const key = t + ':' + slot;
+  if (slotMax(sl) < 1) return;
+  if (!slotMulti(sl)) files = files.slice(0, 1);
+  else if (at === null && slotMax(sl) !== Infinity) {
+    const room = Math.max(0, slotMax(sl) - ST[t].assets[slot].length - (UPLOADING[key] || []).length);
+    if (files.length > room) { toast(`${sl.label}最多放 ${slotMax(sl)} 个${room ? `，只加前 ${room} 个` : ''}`, 'err'); files = files.slice(0, room); }
+  }
   for (const f of files) {
     const u = { name: f.name, pct: 0 };
     (UPLOADING[key] = UPLOADING[key] || []).push(u);
@@ -502,8 +547,9 @@ function addItem(t, slot, r, at = null) {
   const sl = TABS[t].slots.find(x => x.key === slot);
   const item = { path: r.path, name: r.name, kind: r.kind, meta: r.meta || {}, poster: r.poster, strip: r.strip };
   const list = ST[t].assets[slot];
-  if (sl.multi && at !== null && at < list.length) list[at] = item;
-  else if (sl.multi) list.push(item); else list.splice(0, list.length, item);
+  if (slotMulti(sl) && at !== null && at < list.length) list[at] = item;
+  else if (slotMulti(sl)) { if (list.length >= slotMax(sl)) { toast(`${sl.label}最多放 ${slotMax(sl)} 个`, 'err'); return; } list.push(item); }
+  else list.splice(0, list.length, item);
   save();
 }
 
@@ -540,7 +586,12 @@ function bindAssets() {
     const pl = e.target.closest('[data-play]');
     if (pl) { e.stopPropagation(); const a = window._au || (window._au = new Audio()); if (a.src.endsWith(encodeURIComponent(pl.dataset.play)) && !a.paused) a.pause(); else { a.src = fileUrl(pl.dataset.play); a.play(); } return; }
     const add = e.target.closest('[data-add]'); if (add) return pick(add.dataset.add);
-    const ins = e.target.closest('[data-ins]'); if (ins && /^(Picture|Video)/.test(ins.dataset.ins)) insert(`<${ins.dataset.ins}>`);
+    const ins = e.target.closest('[data-ins]'); if (ins && !e.target.closest('select, input') && /^(Picture|Video|Audio)/.test(ins.dataset.ins)) insert(`<${ins.dataset.ins}>`);
+  });
+  box.addEventListener('change', e => {
+    const el = e.target, L = S().assets.vids || [];
+    if (el.dataset.vmp !== undefined && L[+el.dataset.vmp]) { L[+el.dataset.vmp].mp = el.value; save(); }
+    if (el.dataset.vwin !== undefined && L[+el.dataset.vwin]) { const v = el.value.replace(/\s+/g, '').replace(/，/g, ','); const ok = v === '' || /^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(v); if (!ok) toast('窗口写法：0、0-2、0,2', 'err'); L[+el.dataset.vwin].win = ok ? v : ''; el.value = L[+el.dataset.vwin].win; save(); }
   });
   // 缩略图：拖卡片改顺序；把文件拖到已有的图上是替换那一张，拖到 + 号（或空白处）是新增
   const clearOver = () => $$('.over, .swap', box).forEach(x => x.classList.remove('over', 'swap'));
@@ -632,7 +683,7 @@ function renderComposerBar() {
     pill('model', 'cpu', `<b>${esc(ck ? shortName(ck.name).replace(/^minimax_h3_/, '') : '没有主模型')}</b><i></i>${esc(pr.name)}`, 'wide') +
     pill('pic', 'single', pic) +
     pill('gen', 'dice', `<b>${s.seedLock ? '种子 ' + s.seed : '随机种子'}</b>${au ? `<i></i>${au}` : ''}`) +
-    pill('more', 'sliders', '更多设置' + (t.window && s.winOn ? '<i></i>长视频 开' : '') + (extra ? '<u></u>' : '')) +
+    pill('more', 'sliders', '更多设置' + (inpMode() ? '<i></i>局部重绘 开' : '') + (t.window && s.winOn ? '<i></i>长视频 开' : '') + (extra ? '<u></u>' : '')) +
     `<span class="grow"></span><button class="gen" id="gen"><span class="g-ic">${ic('spark')}</span>生成${n > 1 ? ` × ${n}` : ''}<kbd>Ctrl ↵</kbd></button></div>`;
   $('#gen').onclick = submit;
   if (sheetKey) placeSheet();
@@ -753,7 +804,7 @@ let _at = null;   // { start, kb, items }
 function atItems() {
   const tk = tokens(), out = [];
   for (const sl of TABS[tab].slots) (S().assets[sl.key] || []).forEach((x, i) => {
-    const t = tk[sl.key][i], tag = /^(Picture|Video)/.test(t) ? `<${t}>` : t === '音频' ? '<Audio 1>' : t;
+    const t = tk[sl.key][i], tag = /^(Picture|Video|Audio)/.test(t) ? `<${t}>` : t;
     out.push({ tag, label: /^</.test(tag) ? tag.slice(1, -1) : tag, name: x.name || '', kind: x.kind, thumb: x.kind === 'audio' ? '' : (x.poster || (x.kind === 'image' ? x.path : '')), slot: sl.label });
   });
   return out;
@@ -935,14 +986,19 @@ function renderInspector() {
   // —— 模型
   h += `<div class="sec" data-s="model">
     <div class="f"><button class="picker" id="pkCkpt"><div class="t"><b>${esc(ck ? shortName(ck.name) : '没有找到主模型')}</b><span>${ck ? `${ck.gb} GB · ${esc(ck.rel.split('/').slice(0, -1).join('/') || 'diffusion_models')}` : '检查设置里的模型目录'}</span></div>${ic('chevD')}</button></div>
-    <div class="f"><div class="lb">采样预设</div><div class="presets">${T.presets.map(p => `
+    <div class="f"><div class="lb">采样预设</div><div class="presets">${T.presets.filter(p => !p.needNew || isNew() || p.id === pr.id).map(p => `
       <button class="preset ${p.id === pr.id ? 'on' : ''}" data-preset="${p.id}"><span class="rd"></span><span><b>${p.name}${p.tag ? `<span class="tagx">${p.tag}</span>` : ''}</b><span>${p.desc}</span></span>${p.pika ? `<span class="pika-sw ${s.pika ? 'on' : ''}" data-pika="1" role="switch" aria-checked="${!!s.pika}" title="${s.pika ? 'pika 已开：用 pika flex LoRA，6 步 sigma。点一下关掉，回到 turbo 8 步' : '打开后换成 pika flex LoRA，用它的 6 步 sigma'}"><em>pika</em><i></i></span>` : ''}</button>`).join('')}</div></div>
     <div class="f"><div class="lb">LoRA<span class="val num">${(pr.loras || []).length + s.loras.length || ''}</span></div>
       ${presetLoras().map((l, i) => `<div class="lora"><div class="lora-top"><b data-ppick="${i}" title="${esc(l.file || l.want)} · 点击选择文件">${esc(shortName(l.file || l.want))}</b><span class="fixed">${l.file ? (l.picked ? '已换文件' : '预设自带') : '<em style="color:var(--warn);font-style:normal">没找到，点左边选</em>'} · ${l.strength}</span></div>
         <div class="lora-path" data-ppick="${i}">${l.file ? esc('loras/' + l.file) : '模型目录里没有 ' + esc(baseName(l.want))}</div></div>`).join('')}
       ${s.loras.map((l, i) => `<div class="lora"><div class="lora-top"><b data-lpick="${i}" title="${esc(l.file)}">${l.file ? esc(shortName(l.file)) : '选择 LoRA…'}</b><button class="lmode" data-lmode="${i}" title="LoRA 的挂载方式：自动（4 位量化的主模型用分支，其余由 tela 决定）、融合 fold（并进权重，不占运行时间）、分支 branch（运行时旁路，不重新量化）、仅参考 ref">${LMODE[l.mode || '']}</button><button class="mini-x" data-ldel="${i}">${ic('x', 's')}</button></div>
         <div class="rng"><input type="range" min="-1" max="2" step="0.05" value="${l.strength}" data-lstr="${i}"><output class="num">${(+l.strength).toFixed(2)}</output></div></div>`).join('')}
-      <button class="addrow" id="addLora">${ic('plus', 's')}添加 LoRA</button></div></div>`;
+      <button class="addrow" id="addLora">${ic('plus', 's')}添加 LoRA</button></div>
+    ${isNew() && !T.slots.every(x => x.key !== 'pics') ? `<div class="f"><div class="lb">RefMod<span class="val num">${(s.refmods || []).length || ''}</span></div>
+      ${(s.refmods || []).map((r, i) => `<div class="lora"><div class="lora-top"><b data-rpick="${i}" title="${esc(r.name)} · 点击换一个">${esc(r.name || '选择 RefMod…')}</b><button class="lmode" data-rcopy="${i}" title="重复几遍：数字越大，这个角色拉得越紧（1–4）">× ${r.copies || 1}</button><button class="mini-x" data-rdel="${i}">${ic('x', 's')}</button></div>
+        <div class="rng"><input type="range" min="0" max="1" step="0.05" value="${r.strength}" data-rstr="${i}"><output class="num">${(+r.strength).toFixed(2)}</output></div></div>`).join('')}
+      <div class="row"><button class="addrow" id="addRefmod" style="flex:1">${ic('plus', 's')}挂一个 RefMod</button>${s.assets.pics && s.assets.pics.length ? `<button class="addrow" id="mkRefmod" style="flex:1" title="把左边的${T.slots.find(x => x.key === 'pics').label}编码一次存起来。以后直接挂上就能用，不用每次重新读图">${ic('spark', 's')}人物图存成 RefMod</button>` : ''}</div>
+      <div class="hint">RefMod 是提前编码好的角色 / 物件参考，放在 models/refmods。挂上后提示词里直接描述这个角色就行，不占 &lt;Picture n&gt; 的编号。</div></div>` : ''}</div>`;
   // —— 画面
   h += `<div class="sec" data-s="pic">`;
   const ratios = T.image ? IRATIOS.map(([k, r]) => [k, r >= 1 ? 18 : 18 * r, r >= 1 ? 18 / r : 18])
@@ -973,19 +1029,28 @@ function renderInspector() {
       <button class="sq" id="dice" title="换一个种子">${ic('dice')}</button>
       <button class="sq ${s.seedLock ? 'on' : ''}" id="lock" title="${s.seedLock ? '已固定，点一下改成每次随机' : '每次随机，点一下固定'}">${ic(s.seedLock ? 'lock' : 'unlock')}</button></div></div>`;
   if (T.audio) h += `<div class="f"><div class="lb">声音</div><div class="seg">${T.audio.map(([v, n]) => `<button data-audio="${v}" class="${s.audio === v ? 'on' : ''}">${n}</button>`).join('')}</div>
-    ${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && !guideOf() && !s.assets.audio.length ? `<div class="hint">现在没有参考视频，没有原片声音可用，生成时会自动按“生成”来。</div>` : ''}</div>`;
+    ${tab === 'ref' && s.audio === 'forced' && isNew() && (s.assets.vids || []).length && !s.assets.audio.length ? `<div class="hint">放了多段参考视频：原片声音不知道该照搬哪一段，生成时会自动按“生成”来。要指定声音就放一段音频参考。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && s.assets.audio.length > 1 && STATUS.tela && STATUS.tela.multi_audio ? `<div class="hint">放了多段音频参考：它们是给不同的人配音色用的，不能照搬原片声音，生成时会自动按“生成”来。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && guideOf() && !(guideOf().meta || {}).audio && !s.assets.audio.length ? `<div class="hint warn">参考视频没有声音，建议选“生成”或“无声”。</div>` : ''}${tab === 'ref' && s.audio === 'forced' && !guideOf() && !s.assets.audio.length ? `<div class="hint">现在没有参考视频，没有原片声音可用，生成时会自动按“生成”来。</div>` : ''}</div>`;
+  if (tab === 'ref' && isNew()) h += `<div class="f"><div class="sec-h" style="margin:0">出片后自动修脸<span class="grow"></span><button class="toggle ${s.autoFix ? 'on' : ''}" id="autoFix" ${inpMode() ? 'disabled' : ''}></button></div>
+    <div class="hint">${inpMode() ? '这次是局部重绘，自己就能开 FaceFix，用不上这个。' : '每条出片后自动再跑一遍 FaceFix：逐帧找脸，只把脸放大高清重画再贴回去，用同样的人物图当参考，声音不动。修好的作为新的一条进历史，原片保留；每条多花一次（较快的）生成时间。'}</div></div>`;
   if (tab === 'ref') h += `<div class="f"><div class="lb">原片脸部模糊<button class="link" id="blurPv" style="margin-left:auto" title="看看参考视频选中的这一段模糊后的样子，以及哪些时间段没找到脸">预览</button></div>
     <div class="seg">${[['', '关'], ['auto', '自动'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5']].map(([v, n]) => `<button data-fblur="${v}" class="${(s.faceBlur || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="hint">人物替换时脸不像人物图、总带着原片的长相，就打开。生成前先把参考视频里的脸模糊掉，动作和表情还在。数字越大越糊，“自动”按脸的大小定。</div></div>`;
   h += `</div>`;
+  h += inpaintSec();
   // —— 长视频
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
     ${s.winOn ? `<div class="row" style="margin-bottom:6px"><label class="f" style="flex:1;margin:0"><div class="lb">窗口帧数</div><input class="inp num" type="number" id="winF" value="${s.winFrames}"></label>
       <label class="f" style="flex:1;margin:0"><div class="lb">重叠帧数</div><input class="inp num" type="number" id="winO" value="${s.winOverlap}"></label></div>
-      <div class="hint">按 tela 文档默认 141 / 39。${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准，会自动用平均融合。' : '分段生成后融合，显存不涨。'}</div>` : `<div class="hint" style="margin:-6px 0 12px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : '超过约 15 秒再开，分段生成后融合，显存不涨。'}</div>`}</div>`;
+      <div class="hint">按 tela 文档默认 141 / 39。${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准，会自动用平均融合。' : '分段生成后融合，显存不涨。'}</div>
+      ${isNew() ? `<div class="f" style="margin:12px 0 0"><div class="lb">窗口衔接</div><div class="seg">${[['', '自动'], ['average', '平均'], ['pin', '接续'], ['warmup', '预热']].map(([v, n]) => `<button data-wblend="${v}" class="${(s.winBlend || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+        <div class="hint">${{ '': '自动：有参考视频用「平均」，没有用「接续」。', average: '平均：各窗口一起算，重叠的地方取平均。有参考视频锁着节奏时用。', pin: '接续：一段接一段生成，前一段的结尾当下一段的开头，接缝不重影，适合说话。', warmup: '预热：前几步按顺序接着算，后面再一起融合。各段的人物和光线更一致，放了多段音频参考时建议用。' }[s.winBlend || '']}</div></div>` : ''}` : `<div class="hint" style="margin:-6px 0 12px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : '超过约 15 秒再开，分段生成后融合，显存不涨。'}</div>`}</div>`;
   // —— 高级
   h += `<details class="adv sec" data-s="adv" open><summary>${ic('chevR', 's')}高级 · 留空跟随预设</summary>
-    <div class="f"><div class="lb">采样器</div><div class="seg">${[['', '预设'], ['euler', 'euler'], ['lcm', 'lcm'], ['piflow', 'piflow']].map(([v, n]) => `<button data-sampler="${v}" class="${s.sampler === v ? 'on' : ''}">${n}</button>`).join('')}</div></div>
+    <div class="f"><div class="lb">采样器</div>${isNew()
+      ? `<select class="inp" id="samplerSel">${[['', '跟随预设' + (pr.sampler ? '（' + pr.sampler + '）' : '')], ...SAMPLERS_NEW].map(([v, n]) => `<option value="${v}" ${s.sampler === v ? 'selected' : ''}>${n}</option>`).join('')}</select>
+         ${MULTISTEP.includes(s.sampler || pr.sampler) ? `<div class="hint">这个采样器要记前几步的结果：开长视频分窗口时，窗口衔接只能用「接续」，生成时会自动改用。</div>` : ''}`
+      : `<div class="seg">${[['', '预设'], ['euler', 'euler'], ['lcm', 'lcm'], ['piflow', 'piflow']].map(([v, n]) => `<button data-sampler="${v}" class="${s.sampler === v ? 'on' : ''}">${n}</button>`).join('')}</div>`}</div>
+    ${pr.id === 'remake' && ck && !/remake/i.test(ck.name) && !s.loras.some(l => /remake/i.test(l.file || '')) ? `<div class="hint warn">现在的主模型和 LoRA 里都没有 Viggle Remake。要么在「模型」里换成 viggle_remake 的主模型，要么在 LoRA 里加一个 viggle_remake 的 LoRA，不然出来的不是 Remake 的效果。</div>` : ''}
     <div class="row"><label class="f" style="flex:1"><div class="lb">步数</div><input class="inp num" type="number" id="steps" value="${s.steps}" placeholder="自动 ${autoSteps()}"></label>
     <label class="f" style="flex:1"><div class="lb">CFG</div><input class="inp num" type="number" step="0.1" id="cfg" value="${s.cfg}" placeholder="${pr.cfg ?? '预设'}"></label></div>
     ${pr.knots ? `<div class="hint">这个预设是 ${autoSteps()} 步${pr.shift ? `，shift ${pr.shift}` : ''}。不填就跟着预设；填了按你填的步数生成对应的 sigma 表。</div>` : ''}
@@ -1004,11 +1069,20 @@ function bindInspector() {
     if (b.id === 'pkCkpt') return pickCkpt(b);
     if (b.id === 'blurPv') return previewBlur();
     if (b.id === 'addLora') return pickLora(b, null);
+    if (b.id === 'addRefmod') return pickRefmod(b, null);
+    if (b.id === 'mkRefmod') return makeRefmod();
+    if (d.rpick !== undefined) return pickRefmod(b, +d.rpick);
     if (d.lpick !== undefined) return pickLora(b, +d.lpick);
     if (d.ppick !== undefined) return pickLora(b, null, +d.ppick);
     if (d.preset) { if (d.preset !== s.preset) s.steps = ''; s.preset = d.preset; }   // 换预设：步数回到这个预设自己的
     else if (d.lmode !== undefined) { const L = s.loras[+d.lmode], o = Object.keys(LMODE); L.mode = o[(o.indexOf(L.mode || '') + 1) % o.length]; }
     else if (d.ldel !== undefined) s.loras.splice(+d.ldel, 1);
+    else if (d.rdel !== undefined) s.refmods.splice(+d.rdel, 1);
+    else if (d.rcopy !== undefined) { const R = s.refmods[+d.rcopy]; R.copies = (R.copies || 1) % 4 + 1; }
+    else if (d.inp !== undefined) inpOf(s).mode = d.inp;
+    else if (b.id === 'inpInv') inpOf(s).invert = !inpOf(s).invert;
+    else if (b.id === 'inpFF') inpOf(s).facefix = !inpOf(s).facefix;
+    else if (b.id === 'autoFix') s.autoFix = !s.autoFix;
     else if (d.ratio) s.ratio = d.ratio;
     else if (d.tier) s.tier = +d.tier;
     else if (d.side) s.side = +d.side;
@@ -1016,25 +1090,31 @@ function bindInspector() {
     else if (d.audio) s.audio = d.audio;
     else if (d.fblur !== undefined) s.faceBlur = d.fblur;
     else if (d.sampler !== undefined) s.sampler = d.sampler;
+    else if (d.wblend !== undefined) s.winBlend = d.wblend;
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
     else return;
-    save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT') renderAssets();
+    save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || d.inp !== undefined) renderAssets();
   });
   box.addEventListener('input', e => {
     const el = e.target, s = S();
     if (el.type === 'range') rangeFill(el);
     if (el.id === 'durR') { s.frames = VALID[+el.value]; $('#durVal').innerHTML = `${secs(s.frames / FPS)}<small>${s.frames} 帧</small>`; save(); }
     if (el.dataset.lstr !== undefined) { s.loras[+el.dataset.lstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
+    if (el.dataset.rstr !== undefined) { s.refmods[+el.dataset.rstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
+    if (el.id === 'inpD') { inpOf(s).denoise = +el.value; $('#inpDV').textContent = (+el.value).toFixed(2); save(); }
   });
   box.addEventListener('change', e => {
     const el = e.target, s = S();
     if (el.id === 'durR') renderInspector();
     if (el.id === 'seed') s.seed = parseInt(el.value) || 0;
+    if (el.id === 'inpG') inpOf(s).grow = clamp(parseInt(el.value) || 0, 0, 256);
+    if (el.id === 'inpF') inpOf(s).feather = clamp(parseInt(el.value) || 0, 0, 256);
     if (el.id === 'winF') s.winFrames = parseInt(el.value) || 141;
     if (el.id === 'winO') s.winOverlap = parseInt(el.value) || 0;
     if (el.id === 'steps') s.steps = el.value === '' ? '' : parseInt(el.value);
+    if (el.id === 'samplerSel') { s.sampler = el.value; save(); renderInspector(); }
     if (el.id === 'cfg') s.cfg = el.value === '' ? '' : +el.value;
     save(); renderComposerBar();
   });
@@ -1095,7 +1175,28 @@ async function pickCkpt(anchor) {
     .sort((a, b) => (a.bad - b.bad) || a.title.localeCompare(b.title, 'en', { sensitivity: 'base', numeric: true }));
   const nb = items.filter(i => i.bad).length;
   items.forEach(i => i.group = i.bad ? `不支持 · ${nb} 个（未剪枝，tela 加载不了）` : `支持 · ${items.length - nb} 个`);
-  popover(anchor, { items, value: ckptOf(), placeholder: '搜索主模型', note: '<b>仅支持剪枝版（pruned）模型</b>未剪枝的排在下面一组，tela 加载不了', onPick: v => { S().ckpt = v; save(); renderInspector(); } });
+  popover(anchor, { items, value: ckptOf(), placeholder: '搜索主模型', note: isNew() ? '<b>支持剪枝版（pruned）</b>以及 tela 自家的 INT4 / NVFP4、Viggle Remake 主模型。未剪枝的排在下面一组，tela 加载不了' : '<b>仅支持剪枝版（pruned）模型</b>未剪枝的排在下面一组，tela 加载不了',
+    onPick: v => { const s = S(); s.ckpt = v;
+      if (isNew() && tab === 'ref' && /remake/i.test(baseName(v)) && s.preset !== 'remake') { s.preset = 'remake'; s.steps = ''; toast('这是 Viggle Remake 主模型，采样预设已换成「Viggle Remake」', 'info', 4200); }
+      save(); renderInspector(); renderComposerBar(); } });
+}
+async function pickRefmod(anchor, idx) {
+  const r = await api('/api/refmods'); const L = (r && r.refmods) || [];
+  if (!L.length) return toast('models/refmods 里还没有 RefMod。先放几张人物图，点「人物图存成 RefMod」做一个', 'info', 5200);
+  const s = S(); s.refmods = s.refmods || [];
+  popover(anchor, { items: L.map(x => ({ value: x.name, title: x.name, sub: `${x.kb} KB · refmods` })), value: idx === null ? null : s.refmods[idx].name, placeholder: `搜索 ${L.length} 个 RefMod`,
+    onPick: v => { if (idx === null) s.refmods.push({ name: v, strength: 1, copies: 1 }); else s.refmods[idx].name = v; save(); renderInspector(); } });
+}
+async function makeRefmod() {
+  const s = S(), pics = (s.assets.pics || []).map(x => x.path); if (!pics.length) return;
+  const name = await askBox('人物图存成 RefMod', { sub: `把左边的 ${pics.length} 张图编码一次，存到 models/refmods。名字只能用英文字母、数字、下划线和短横线。要用一下显卡，几秒到几十秒。`, input: '', placeholder: '例如 girl_a', ok: '开始制作' });
+  if (!name) return;
+  if (!/^[A-Za-z0-9_-]{1,48}$/.test(name.trim())) return toast('名字只能用英文字母、数字、下划线和短横线', 'err');
+  toast('正在制作 RefMod…', 'info', 4000);
+  const r = await api('/api/refmods/build', { name: name.trim(), refs: pics, size: '1.0mp', concept: 'character' });
+  if (!r.ok) return toast(r.error || 'RefMod 没做成', 'err', 8000);
+  s.refmods = s.refmods || []; if (!s.refmods.some(x => x.name === r.refmod.name)) s.refmods.push({ name: r.refmod.name, strength: 1, copies: 1 });
+  save(); renderInspector(); toast(`RefMod 已保存并挂上：${r.refmod.name}`, 'ok', 4200);
 }
 async function pickLora(anchor, idx, pi) {
   await refreshModels(true);
@@ -1316,6 +1417,7 @@ function renderResbar(h) {
     + `<span class="wide"><u title="${esc(ckN)}"><b>${esc(ckN)}</b><em>模型</em></u>${loH}</span>`;
   $('#resMeta').classList.remove('hidden');
   bar.innerHTML = A('star', 'star', h.star ? '已收藏' : '收藏', '收藏', h.star) + A('again', 'redo', '再来', '同样参数换个种子再来一次') + A('reuse', 'copy', '复用', '把这条的参数和素材填回去')
+    + (isNew() && h.status === 'done' ? A('fix', 'users', '修脸', 'FaceFix：逐帧找脸，只把脸那一块放大高清重画再贴回去，其余画面和声音不动。会排一个新任务，原片保留') : '')
     + (!isImg(h.out) ? A('frame', 'frame', '接续', '截结果的最后一帧，放进首尾帧页继续生成') : A('toref', 'send', '当人物图', '把这张图放进人物替换页的人物图'))
     + A('open', 'folder', '文件夹', '打开所在文件夹') + `<a class="act" href="${fileUrl(h.out, 1)}" title="下载">${ic('download')}<span>下载</span></a>`;
   bar.classList.remove('hidden');
@@ -1325,6 +1427,7 @@ async function resultAction(a, h) {
   if (a === 'star') { h.star = !h.star; await api('/api/history/star', { id: h.id, star: h.star }); renderResbar(selItem()); renderDock(true); }
   if (a === 'again') { await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand }); }
   if (a === 'reuse') reuse(h);
+  if (a === 'fix') { const r = await api('/api/facefix', { id: h.id }); toast(r.ok ? '修脸任务已排进队列，修好的会作为新的一条出现在历史里' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); }
   if (a === 'open') api('/api/open', { path: h.out });
   if (a === 'frame') {
     const r = await api('/api/frame', { path: h.out, at: 'last' });
@@ -1343,6 +1446,31 @@ function reuse(h) {
 }
 
 // ================================================================== 提交
+// 局部重绘
+const inpOf = s => s.inp || (s.inp = { mode: '', grow: 8, feather: 12, invert: false, denoise: 1, facefix: false });
+// 这次生成用不用局部重绘：'' 不用，'face' 自动找脸，'mask' 用上传的遮罩
+function inpMode(o = null, t = tab) {
+  const s = ST[t]; if (!isNew()) return '';
+  if (t === 'img') return (s.assets.canvas || []).length ? (inpOf(s).mode === 'face' ? 'face' : 'mask') : '';
+  if (t !== 'ref' || !guideOf(t) || presetOf(t).id === 'remake' || (o && (!o.video || o.pass))) return '';
+  return inpOf(s).mode || '';
+}
+function inpaintSec() {
+  const s = S(), I = inpOf(s), on = inpMode(), img = tab === 'img';
+  if (!isNew() || (img ? !(s.assets.canvas || []).length : !(tab === 'ref' && guideOf()))) return '';
+  if (tab === 'ref' && presetOf().id === 'remake') return '';
+  const modes = img ? [['mask', '上传遮罩'], ['face', '自动找脸']] : [['', '关'], ['face', '自动找脸'], ['mask', '上传遮罩']];
+  return `<div class="sec" data-s="inp"><div class="sec-h">局部重绘</div>
+    <div class="f"><div class="seg">${modes.map(([v, n]) => `<button data-inp="${v}" class="${on === v ? 'on' : ''}">${n}</button>`).join('')}</div>
+    <div class="hint">${on ? (img ? '底图' : '参考视频') + '当底片：只重画' + (on === 'face' ? '脸的位置（生成前自动逐帧找脸做遮罩）' : '遮罩里白色的地方') + '，其余画面原样保留。提示词只写重画的那一块要变成什么样。' + (img ? '' : '声音选“原片声音”就沿用底片的声音。') : '打开后参考视频变成底片：只改圈出来的那一块（比如只重画脸、只换一件衣服），其余画面一帧不动。'}</div></div>
+    ${on ? `<div class="f"><div class="lb">重画强度<span class="val num" id="inpDV">${(+I.denoise).toFixed(2)}</span></div><input type="range" min="0.3" max="1" step="0.05" value="${I.denoise}" id="inpD">
+      <div class="hint">1 = 完全重画。0.55–0.75 会留住底片原来的结构和神态，适合修脸。</div></div>
+    <div class="row"><label class="f" style="flex:1"><div class="lb">遮罩外扩 px</div><input class="inp num" type="number" min="0" max="256" id="inpG" value="${I.grow}"></label>
+      <label class="f" style="flex:1"><div class="lb">边缘羽化 px</div><input class="inp num" type="number" min="0" max="256" id="inpF" value="${I.feather}"></label></div>
+    ${on === 'mask' ? `<div class="sec-h" style="margin-top:10px">反转遮罩<span class="grow"></span><button class="toggle ${I.invert ? 'on' : ''}" id="inpInv"></button></div><div class="hint" style="margin:-6px 0 10px">遮罩画的是要保留的地方时打开。</div>` : ''}
+    <div class="sec-h" style="margin-top:10px">脸部修复 FaceFix<span class="grow"></span><button class="toggle ${I.facefix ? 'on' : ''}" id="inpFF"></button></div>
+    <div class="hint" style="margin:-6px 0 0">只把遮罩那一块裁出来放大、高清重画，再无缝贴回去。脸小、脸糊的成片用它修，比整幅重画快好几倍。</div>` : ''}</div>`;
+}
 function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词、用哪几张图、取视频的哪一段都由它定，其余用页面设置
   const T = TABS[tab], s = S(), pr = presetOf();
   if (!o) {
@@ -1353,18 +1481,29 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   if (!prof.checkpoint) throw new Error('没有找到主模型，检查设置里的模型目录');
   for (const l of presetLoras()) if (!l.file) throw new Error(`「${pr.name}」要用的 LoRA 不在模型目录里：${baseName(l.want)}。放进 models/loras，或在下面的 LoRA 里点它另选一个文件`);
   const req = { prompt: o ? o.prompt : s.prompt.trim() };
+  const nVids = tab === 'ref' ? Math.min((s.assets.vids || []).length, slotMax(T.slots.find(x => x.key === 'vids') || {})) : 0;
+  if (nVids && !guideOf() && !o) throw new Error('附加参考视频要和中间的参考视频一起用：先放一段参考视频');
   if (s.neg.trim()) req.prompt_neg = s.neg.trim();
   let trim = null, cut = null;
+  const inpOn = inpMode(o), I = inpOf(s);
+  if (inpOn === 'mask' && !(s.assets.mask || [])[0]) throw new Error('局部重绘：先在左边放一张遮罩（白色 = 要重画的地方），或改成“自动找脸”');
   if (tab === 'fl') {
     if (s.assets.first[0]) req.first_frame = s.assets.first[0].path;
     if (s.assets.last[0]) req.last_frame = s.assets.last[0].path;
   } else {
     const refs = [];
     T.slots.forEach(sl => s.assets[sl.key].forEach((x, i) => {
+      if (i >= slotMax(sl) || sl.plain) return;             // 换回旧引擎后，多出来的音频不发；遮罩、底图不算参考素材
+      if (inpOn && sl.kind === 'video') return;             // 局部重绘：参考视频当底片用，不再当参考
       if (o && sl.key === 'pics' && o.pics && !o.pics.includes(i + 1)) return;
-      if (o && sl.key === 'video' && (!o.video || o.pass)) return;
+      if (o && sl.kind === 'video' && (!o.video || o.pass)) return;
+      if (sl.key === 'vids') return refs.push(x.path + (x.mp ? ':' + x.mp : '') + (T.window && s.winOn && x.win ? ':w' + x.win : ''));
       refs.push(x.path);
     }));
+    if (pr.id === 'remake' && isNew()) {                    // Viggle Remake：参考视频在前当画布，人物图 / RefMod 在后当角色表
+      if (!guideOf() || !(s.assets.pics.length || (s.refmods || []).some(x => x.name))) throw new Error('Viggle Remake 要一段参考视频，加至少一张人物图（或一个 RefMod）');
+      const isV = p => /\.(mp4|mov|mkv|webm|avi|m4v)(:|$)/i.test(p); refs.sort((a, b) => isV(b) - isV(a));
+    }
     if (refs.length) req.refs = refs;
     if (o && o.first && s.assets.pics[o.first - 1]) req.first_frame = s.assets.pics[o.first - 1].path;
   }
@@ -1380,6 +1519,8 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   if (!T.image) req.frames = o ? (g ? trimFrames(g) : framesFor(o.len)) : refFrames();
   if (o && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
   if (T.audio) req.audio = (o && o.audio) || s.audio;
+  if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
+  if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
   if (!g && req.audio === 'forced' && (o || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
   if (T.window && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
   const sampler = s.sampler || pr.sampler; if (sampler) req.sampler = sampler;
@@ -1387,13 +1528,19 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
+  if (req.window_frames && isNew()) { const wb = MULTISTEP.includes(sampler) ? 'pin' : (s.winBlend || ''); if (wb) req.window_blend = wb; }
   if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
+  else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
   if (pr.shift) opts.push('shift=' + pr.shift);
+  if (pr.opts) opts.push(...pr.opts);
   if (opts.length) req.options = opts;
   const n = T.image ? s.count : 1, seed0 = s.seedLock ? +s.seed : -1;
   return Array.from({ length: n }, (_, i) => ({ tab, request: { ...req, seed: seed0 === -1 ? -1 : seed0 + i }, profile: prof, form: o ? { ...deep(s), prompt: o.prompt, autoFill: false } : deep(s), trim, cut, expand: !o && !!(s.autoFill && canFill()), looks: looksOf(tab),
-    blur: (tab === 'ref' && g && !(o && o.pass) && (o && o.blur != null ? o.blur : s.faceBlur)) || null }));
+    autofix: !o && tab === 'ref' && isNew() && !inpOn && !!s.autoFix,
+    inpaint: inpOn ? { mode: inpOn, mask: inpOn === 'mask' ? s.assets.mask[0].path : '', canvas: tab === 'img' ? s.assets.canvas[0].path : '', grow: +I.grow || 0, feather: +I.feather || 0, invert: !!I.invert, denoise: +I.denoise || 1, facefix: !!I.facefix } : null,
+    refmods: isNew() ? (s.refmods || []).filter(x => x.name).map(x => ({ name: x.name, strength: +x.strength, copies: +x.copies || 1 })) : [],
+    blur: (!inpOn && tab === 'ref' && g && !(o && o.pass) && (o && o.blur != null ? o.blur : s.faceBlur)) || null }));
 }
 async function enqueue(job) {
   const r = await api('/api/jobs', job);
@@ -1499,8 +1646,12 @@ function renderStatus() {
   const sig = MDM ? [curId, cur && cur.stage ? 1 : 0, st.queue.map(q => q.id).join(','), HIST.length].join('|') : '';
   if (MDM && sig !== MDM.sig) { MDM.sig = sig; renderMdStrip(); }
 }
+const capsKey = () => { const t = STATUS.tela || {}; return (t.new ? 'n' : '') + (t.multi_audio ? 'a' : ''); };
 async function poll() {
-  try { STATUS = await api('/api/status'); renderStatus(); }
+  try {
+    const was = capsKey(); STATUS = await api('/api/status'); renderStatus();
+    if (capsKey() !== was) { renderAssets(); renderInspector(); renderComposerBar(); }   // 引擎能力（新旧版）第一次拿到或换了引擎：素材栏、预设、采样器要跟着变
+  }
   catch (e) { $('#sDot').className = 'dot error'; $('#sTxt').textContent = '连不上后台，确认 H3-tela Studio 还开着'; }
 }
 async function cancelAll() {
@@ -1655,6 +1806,7 @@ function bindDock() {
       ['复用参数和素材', () => reuse(h), 'copy'],
       ['再来一次（换种子）', () => resultAction('again', h), 'redo'],
     ];
+    if (h.status === 'done' && isNew()) items.push(['修脸（FaceFix）', () => resultAction('fix', h), 'users']);
     if (h.status === 'done') items.push([h.star ? '取消收藏' : '收藏', () => resultAction('star', h), 'star'], ['打开所在文件夹', () => api('/api/open', { path: h.out }), 'folder'], ['下载', () => { location.href = fileUrl(h.out, 1); }, 'download']);
     items.push(['查看发给 tela 的参数', () => openText('任务参数', JSON.stringify({ 用户写的提示词: h.request && h.request.prompt, 自动补齐: !!h.prompt_sent, profile: h.profile, trim: h.trim, cut: h.cut, request: h.request_sent || h.request, result: h.result, error: h.error }, null, 2)), 'doc'], '-',
       ['删除…', () => askDelete([h]), 'trash', 'danger']);
@@ -1889,7 +2041,11 @@ async function openSettings() {
       <span class="set-warn" id="s_mwarn" ${modelsNote(r) ? '' : 'hidden'}>${esc(modelsNote(r))}</span></div>
     <div class="set-col"><b>tela 程序</b><span>留空 = 用自带的 bin\\tela.exe</span><input class="inp" id="s_exe" value="${esc(s.tela_exe)}" placeholder="${esc(r.own_tela || '')}"></div>
     <div class="set-row"><div class="t"><b>显存上限</b><span>显存不够时限制 tela 占用；5090 用 auto 即可</span></div>
-      <div class="ctl"><div class="seg" id="s_vram">${['auto', '24gb', '16gb', '12gb'].map(v => `<button data-v="${v}" class="${s.vram_budget === v ? 'on' : ''}">${v}</button>`).join('')}</div></div></div>
+      <div class="ctl"><select class="inp" id="s_vram" style="width:auto;min-width:110px">${['auto', '24gb', '16gb', '12gb', '8gb', '6gb', ...(isNew() ? ['4gb', '3gb'] : []), ...(['auto', '24gb', '16gb', '12gb', '8gb', '6gb', '4gb', '3gb'].includes(s.vram_budget) ? [] : [s.vram_budget])].map(v => `<option value="${v}" ${s.vram_budget === v ? 'selected' : ''}>${v === 'auto' ? '自动' : v.replace('gb', ' GB')}</option>`).join('')}</select></div></div>
+    ${isNew() ? `<div class="set-row"><div class="t"><b>GPU 占用上限</b><span>让 tela 生成时别把显卡吃满，留一点给别的程序。会变慢一些；不限最快</span></div>
+      <div class="ctl"><div class="seg" id="s_gpul">${[['off', '不限'], ['90', '90%'], ['75', '75%'], ['50', '50%']].map(([v, n]) => `<button data-v="${v}" class="${(s.gpu_limit || 'off') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
+    <div class="set-row"><div class="t"><b>文本编码器精度</b><span>自动：tela 在 text_encoders 里自己挑（有 4 位的优先用 4 位，省显存、编码更快）。官方支持三个文件：int8_convrot、int4（对应 w4a8）、nvfp4_awq（对应 NVFP4，只限 50 系）。指定一种时，模型目录里要有对应的那个文件</span></div>
+      <div class="ctl"><div class="seg" id="s_tq">${[['auto', '自动'], ['int8', 'int8'], ['w4a8', '4 位 w4a8'], ['nvfp4a8', 'NVFP4 · 50 系']].map(([v, n]) => `<button data-v="${v}" class="${(s.text_quant || 'auto') === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>` : ''}
     <div class="set-row"><div class="t"><b>编码器常驻内存</b><span>开了编码更快，但要 40GB 以上空闲内存</span></div>
       <div class="ctl"><div class="seg" id="s_pre">${[['auto', '自动'], ['on', '开'], ['off', '关']].map(([v, n]) => `<button data-v="${v}" class="${s.preload_codecs === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-row"><div class="t"><b>Spark 加速</b><span>tela 的稀疏注意力：除开头 2 步外只算最相关的 20% 注意力。开着快，关掉画质更接近 ComfyUI，但明显变慢，长视频更慢</span></div>
@@ -1923,7 +2079,7 @@ async function openSettings() {
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: segPick('s_vram'), preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), notify: $('#s_notify').classList.contains('on') });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), notify: $('#s_notify').classList.contains('on') });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
@@ -1960,7 +2116,8 @@ async function openSettings() {
     if (b.dataset.miss) { e.stopImmediatePropagation(); modelBox('缺少这个精度的视频 VAE', `模型目录的 vae 文件夹里没有 ${b.dataset.v} 版的视频 VAE${b.dataset.v === 'fp16' ? '（' + r.vae.fp16_file + '）' : ''}，或者文件不对。`, `下载后放到 ${r.vae.dir}`); }
     else if (b.dataset.nogpu) { e.stopImmediatePropagation(); modelBox('这块显卡不支持 int4 解码', 'tela 的 int4 解码只支持 RTX 40 系及更早的显卡，RTX 50 系上选了会启动失败。', '用默认或 int8 即可。', false); }
   }, true));
-  $$('#s_vram button, #s_pre button, #s_spark button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
+  $('#s_vram').onchange = () => saveNow();
+  $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });
   $('#s_out').onclick = () => api('/api/open_dir', { dir: 'outputs' });

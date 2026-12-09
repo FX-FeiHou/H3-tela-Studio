@@ -317,3 +317,47 @@ def blur_video(src, out, setting, meta, log=None):
     if not Path(out).exists() or Path(out).stat().st_size < 1000:
         raise RuntimeError("脸部模糊：写出视频失败")
     return str(out), stats
+
+
+def face_mask(src, out, meta, log=None):
+    """给局部重绘用的脸部遮罩：黑底，脸的位置是白色椭圆（白 = 重画，黑 = 保留）。
+    src 是视频就出同样长的黑白视频，是图片就出一张 png。返回 (遮罩路径或 None, 统计)；一张脸都没找到返回 None。"""
+    np, _ = _libs()
+    width, height = int(meta.get("width") or 0), int(meta.get("height") or 0)
+    fps = float(meta.get("fps") or 24) or 24.0
+    if not width or not height:
+        raise RuntimeError("脸部遮罩：读不到画面的尺寸")
+    raw = face_boxes(src, width, height, progress=(lambda n: log(f"脸部遮罩：已找完 {n} 帧")) if log else None)
+    boxes = smooth_boxes(raw)
+    total, found = len(boxes), sum(1 for b in boxes if b is not None)
+    stats = {"frames": total, "found": found, "gaps": _gaps([b is not None for b in boxes], fps)}
+    if not found:
+        return None, stats
+    still = str(out).lower().endswith(".png")
+    tail = ["-frames:v", "1", str(out)] if still else ["-c:v", "libx264", "-crf", "10", "-preset", "fast", "-pix_fmt", "yuv420p", str(out)]
+    enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{width}x{height}", "-r", f"{fps:.6g}", "-i", "-"] + tail,
+                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NOWIN)
+    try:
+        for b in boxes:
+            frame = np.zeros((height, width), np.uint8)
+            if b is not None:
+                x1, y1, x2, y2 = b
+                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+                ax, ay = max(2.0, (x2 - x1) * 0.72), max(2.0, (y2 - y1) * 0.82)      # 比脸框大一圈：带上发际线和下巴
+                left, right = max(0, int(cx - ax)), min(width, int(cx + ax) + 1)
+                top, bottom = max(0, int(cy - ay)), min(height, int(cy + ay) + 1)
+                if right > left and bottom > top:
+                    yy, xx = np.mgrid[top:bottom, left:right]
+                    frame[top:bottom, left:right][((xx - cx) / ax) ** 2 + ((yy - cy) / ay) ** 2 <= 1.0] = 255
+            enc.stdin.write(frame.tobytes())
+            if still:
+                break
+    finally:
+        try:
+            enc.stdin.close()
+        except OSError:
+            pass
+        enc.wait()
+    if not Path(out).is_file() or Path(out).stat().st_size < 64:
+        raise RuntimeError("脸部遮罩：写文件失败")
+    return str(out), stats

@@ -450,7 +450,7 @@ body.busy .composer::before { opacity:1; animation:spin 3.2s linear infinite; }
 .sheet-body { flex:1; overflow-y:auto; overflow-x:hidden; padding:2px 18px 8px; }
 .sheet .sec { border-top:0 !important; padding:0 0 2px !important; }
 .sheet[data-show=model] .sec:not([data-s=model]), .sheet[data-show=pic] .sec:not([data-s=pic]), .sheet[data-show=gen] .sec:not([data-s=gen]),
-.sheet[data-show=more] .sec:not([data-s=win]):not([data-s=adv]) { display:none; }
+.sheet[data-show=more] .sec:not([data-s=win]):not([data-s=adv]):not([data-s=inp]) { display:none; }
 .sheet .sec[data-s=win] + .sec[data-s=adv] { border-top:1px dashed var(--line-2) !important; padding-top:14px !important; margin-top:2px; }
 
 /* ---------------------------------------------------------------- 参数检查器 */
@@ -1264,3 +1264,44 @@ html.theme-dark select.inp option { background:#1c1929; color:#f1edfa; }
 /* 报错的英文原文：小一号、淡一点，放在中文说明下面 */
 .empty.err p.raw { margin-top:10px; font-size:11.5px; color:var(--faint); font-family:ui-monospace, Consolas, monospace; user-select:text; }
 .histtip .ht-raw { margin-top:4px; font-size:11px; color:var(--faint); word-break:break-all; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+
+/* ---------------------------------------------------------------- v58：素材栏放不下时参考图自动缩小，再不行出细滚动条 */
+.cast .thumbs { grid-template-columns:repeat(2, 1fr) !important; }
+.cast-body[data-tc="3"] .thumbs { grid-template-columns:repeat(3, 1fr) !important; gap:13px 11px; }
+.cast-body[data-tc="4"] .thumbs { grid-template-columns:repeat(4, 1fr) !important; gap:12px 9px; }
+.cast-body[data-tc="5"] .thumbs { grid-template-columns:repeat(5, 1fr) !important; gap:11px 7px; }
+.cast-body[data-tc="3"] .th { border-radius:11px; padding:2px; }
+.cast-body[data-tc="4"] .th, .cast-body[data-tc="5"] .th { border-radius:9px; padding:2px; }
+.cast-body[data-tc="3"] .th img { border-radius:9px; }
+.cast-body[data-tc="4"] .th img, .cast-body[data-tc="5"] .th img { border-radius:7px; }
+.cast-body[data-tc="3"] .th .tk { font-size:9.5px; padding:0 6px; }
+.cast-body[data-tc="4"] .th .tk, .cast-body[data-tc="5"] .th .tk { font-size:9px; padding:0 4px; bottom:-6px; letter-spacing:0; }
+.cast-body[data-tc="5"] .th .tk { font-size:8px; padding:0 3px; }
+.cast-body[data-tc="4"] .th .rm, .cast-body[data-tc="5"] .th .rm { width:18px; height:18px; top:-6px; right:-6px; }
+.cast-body.tight .slot { margin-bottom:14px; }
+.cast-body.tight .slot-head { margin-bottom:7px; }
+.cast-body.tight .tip { display:none; }
+.cast-body { scrollbar-width:auto; scrollbar-color:auto; scrollbar-gutter:stable; }
+.cast-body::-webkit-scrollbar { display:block; width:5px; }
+.cast-body::-webkit-scrollbar-track { background:transparent; }
+.cast-body::-webkit-scrollbar-thumb { background:color-mix(in srgb, var(--accent) 50%, transparent); border-radius:5px; border:0; }
+.cast-body::-webkit-scrollbar-thumb:hover { background:var(--accent); }
+
+/* ---------------------------------------------------------------- v59：音频参考可以放多段 */
+.alist { display:flex; flex-direction:column; gap:8px; }
+.alist .acard { cursor:pointer; padding:8px 10px; }
+.alist .acard.up { opacity:.7; cursor:default; }
+.alist.over { outline:2px dashed var(--accent); outline-offset:4px; border-radius:16px; }
+.acard .t span .atk { font:700 10.5px var(--num); font-style:normal; color:#fff; background:var(--grad); padding:1px 7px; border-radius:999px; margin-right:6px; }
+.aadd { display:flex; align-items:center; justify-content:center; gap:6px; height:34px; border-radius:12px; border:1.5px dashed var(--accent-line); background:var(--accent-soft); color:var(--accent); font-size:12.5px; font-weight:600; cursor:pointer; }
+.aadd:hover { background:color-mix(in srgb, var(--accent) 20%, transparent); }
+
+/* ---------------------------------------------------------------- v60：附加参考视频卡片、小下拉 */
+.acard.vref { align-items:flex-start; }
+.acard .ic.pv { width:46px; height:46px; border-radius:10px; overflow:hidden; background:#16132a; }
+.acard .ic.pv img { width:100%; height:100%; object-fit:cover; display:block; }
+.acard .vopt { display:flex; gap:6px; margin-top:6px; }
+.mini-sel, .mini-inp { height:24px; border-radius:8px; border:1px solid var(--line-2); background:var(--card-2); color:var(--text); font-size:11.5px; padding:0 6px; min-width:0; }
+.mini-sel { flex:none; }
+.mini-inp { flex:1; width:60px; }
+.mini-sel option { background:var(--opt-bg, #1c1929); color:var(--opt-fg, #f1edfa); }
