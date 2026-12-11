@@ -38,6 +38,11 @@ def _shape(m, t):
     return f"{name} 的内部结构和 tela 要的不一样：不是给 H3 用的，或者是 tela 不支持的压缩版本。换成官方的 int8 版。"
 
 
+def _nolora(m, t):
+    name = re.split(r"[\\/]", m.group(1).strip())[-1]
+    return "找不到 LoRA 文件：" + name + "。它可能被移走、改名或删掉了。在下面的 LoRA 里重新选一个，或者把文件放回 models\\loras。"
+
+
 def _win32(m, t):
     return {"2": "找不到文件：路径不对，或者文件被移走了。", "3": "找不到文件夹：路径不对，或者文件夹被移走了。",
             "5": "没有权限读这个文件：换一个文件夹放模型，或者检查杀毒软件有没有拦。",
@@ -163,6 +168,9 @@ _TABLE = [
     (r"'?cfg'? must be|--cfg must be|cfg_scale must be", "CFG 填错了，要是 0 或更大的数。"),
     (r"'seed' must be", "种子填错了，要是 0 或更大的整数（-1 表示随机）。"),
     # ---- 主模型、LoRA
+    (r"LoRA not found: (.*)", _nolora),
+    (r"names no linear of the model|LoRA .*(unsupported|unknown) (target|module|key)",
+     "这个 LoRA 里有 tela 不支持的层（比如 adaln_proj），加载不了。去掉这个 LoRA，或者换一个版本（例如 turbo 8 步的 v1.2 换成 v1.0）。"),
     (r"no tensor",
      "这个主模型 tela 读不了，多半是未剪枝版（只能在 ComfyUI 里用）。在「模型」里换一个文件名带 pruned 的。"),
     (r"pre-quantized self-contained (INT4|NVFP4)",
@@ -210,6 +218,8 @@ _TABLE = [
     (r"serve: (listen|socket|WSAStartup)|invalid IPv4 listen|listen port must be|--port must be",
      "tela 的端口打不开：可能已经有一个 tela 在运行，或者被安全软件拦了。把工作台完全关掉再打开；还不行就重启电脑。"),
     # ---- 显卡驱动
+    (r"no kernel image is available for execution on the device",
+     "这块显卡太老，tela 用不了：tela 只支持 RTX 30 / 40 / 50 系（以及同代的专业卡）。RTX 20 系、GTX 16 系和更早的显卡请继续用 ComfyUI。"),
     (r"missing CUDA driver symbol|Heap: cannot load|nvcuda|cudart|cublas|CUDA_ERROR_NO_DEVICE|no CUDA|CUDA driver|Architecture Mismatch",
      "显卡驱动有问题：没检测到可用的 NVIDIA 显卡，或者驱动太旧。把 NVIDIA 驱动更新到最新版后重启电脑。"),
     (r"the engine has no weights loaded", "模型没有加载成功。重新选一次主模型，或者把工作台关掉再打开。"),
@@ -226,6 +236,9 @@ _TABLE = [
     (r"^HTTP (\d+)$", "tela 拒绝了这次请求，但没说原因。看右上角「日志」的最后几行。"),
     (r"must be (positive|a finite number|a valid integer|0 or more|1 or more|finite|non-negative)|must be in \(|needs a positive",
      "有一个参数的数值 tela 不接受（比如填了 0、负数或不是数字）。检查「更多设置」里手动填过的数字，清空就会用默认值。"),
+    # ---- 编码（tela 0.5.18 在 GBK 编码的中文 Windows 上读中文提示词会报这个，0.5.19 已修）
+    (r"No mapping for the Unicode character exists|ERROR_NO_UNICODE_TRANSLATION|\(win32 error 1113\)",
+     "tela 处理中文时出了编码错误（系统编码问题）。请把工作台更新到最新版；还是不行的话，按 Win+R 输入 intl.cpl → 管理 → 更改系统区域设置，勾选「Beta 版：使用 Unicode UTF-8」后重启电脑，或者暂时改用英文提示词。"),
     # ---- 系统
     (r"WinError 2\b|No such file or directory|FileNotFoundError", "找不到需要的文件：素材或成片可能被移走了。把素材重新放一次。"),
     (r"WinError (5|32)\b|Permission denied|PermissionError", "文件没有权限或者正被占用：关掉正在打开它的程序（播放器、剪辑软件），再试一次。"),

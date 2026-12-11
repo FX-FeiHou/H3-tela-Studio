@@ -70,9 +70,224 @@ const ic = (n, c = '') => `<svg class="i ${c}" viewBox="0 0 24 24">${P[n] || ''}
 
 // ================================================================== 常量与页面配置
 const FPS = 24;
-const VALID = Array.from({ length: 35 }, (_, k) => 17 * (k + 1) + 5);           // 22 … 600
+const VALID = Array.from({ length: 85 }, (_, k) => 17 * (k + 1) + 5);           // 22 … 1450（60 秒）
 // H3 一次只能生成 17k+5 帧。选区多长成片就多长：帧数往上取一档，多出来的几帧由后端裁掉
 const MAXF = VALID[VALID.length - 1];
+// 一次（不分窗口）大约能生成多少帧：按设置里的「显存上限」，选自动时按显卡显存。
+// tela 文档：开 Spark 单次最长约 651 帧（27 秒）；其他档位是估算。显存不够时 tela 自己也会自动分窗口
+let GPU_MB = 0;
+function singleMaxF() {
+  const b = (SETTINGS && SETTINGS.vram_budget) || 'auto';
+  const v = b !== 'auto' ? parseFloat(b) : GPU_MB / 1024;
+  if (!v) return 362;
+  return v >= 30 ? 651 : v >= 22 ? 481 : v >= 14 ? 362 : v >= 10 ? 243 : 141;
+}
+// tela 的窗口划分：步长按 17 帧取整（约等于 窗口 - 重叠），最后一个窗口贴着结尾放
+function winList(frames, wf, wo) {
+  if (!(wf > 0) || frames <= wf) return [[0, frames]];
+  const st = Math.max(17, Math.round((wf - wo) / 17) * 17), out = [];
+  for (let a = 0; a + wf < frames; a += st) out.push([a, a + wf]);
+  out.push([frames - wf, frames]);
+  return out;
+}
+function winWarnText() { return `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），建议打开「长视频分窗口」`; }
+function tipWin() { const T = TABS[tab]; if (T.window && !S().winOn && refFrames() > singleMaxF()) toast(winWarnText(), 'info', 4500); }
+// 分窗口的预设：窗口帧数（都要是 17k+5），重叠都用 tela 文档的 39 帧
+const WIN_OV = 39, WIN_PRESETS = [[141, '标准'], [243, '中'], [362, '大'], [481, '特大']];
+// 生成前检查：分窗口而且没有参考视频带节奏的，提示词要用 || 分成和窗口一样多的段；没分好就弹窗，点了确定才继续
+// —— 按 [Shot n] 把提示词拆成每个窗口一段（用 || 连起来）
+// 镜头时间认三种写法：[Shot 3] 3.00–4.50 秒（起止）、[Shot 3] At 00:04.200,（只写切点）、不写时间（平均分）
+const SEC_NAMES = ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music'];
+const SHOT_RE = /^[ \t]*\[Shot\s*(\d+)\]/gim;
+const hasShots = p => /^[ \t]*\[Shot\s*\d+\]/im.test(p || '');
+function shotsOf(desc, total) {
+  const ms = [...desc.matchAll(SHOT_RE)];
+  if (!ms.length) return { head: desc, shots: [] };
+  const shots = ms.map((m, i) => {
+    const body = desc.slice(m.index, i + 1 < ms.length ? ms[i + 1].index : desc.length), tag = m[0].length;
+    const r = /(\d+(?:\.\d+)?)\s*(?:秒|s|sec)?\s*[–—\-~～至到]\s*(\d+(?:\.\d+)?)\s*(秒|s\b|sec\b|seconds?\b)/i.exec(body.slice(tag, tag + 120));
+    const a = /\bAt\s+(?:(\d+):)?(\d+(?:\.\d+)?)\s*(?:s\b|秒)?\s*[,，]?\s*/i.exec(body.slice(tag, tag + 40));
+    const sh = { n: +m[1], body, t0: null, t1: null, kind: 'none' };
+    if (r && (!a || r.index < a.index)) Object.assign(sh, { t0: +r[1], t1: +r[2], kind: 'range', at: tag + r.index, len: r[0].length, unit: r[3] });
+    else if (a) Object.assign(sh, { t0: +a[2] + 60 * (+a[1] || 0), kind: 'at', at: tag + a.index, len: a[0].length });
+    return sh;
+  });
+  if (shots.every(x => x.t0 == null)) shots.forEach((x, i) => { x.t0 = total * i / shots.length; });
+  if (shots[0].t0 == null) shots[0].t0 = 0;
+  for (let i = 0; i < shots.length; i++) if (shots[i].t0 == null) {
+    let j = i; while (j < shots.length && shots[j].t0 == null) j++;
+    const a = shots[i - 1].t0, b = j < shots.length ? shots[j].t0 : total;
+    for (let k = i; k < j; k++) shots[k].t0 = a + (b - a) * (k - i + 1) / (j - i + 1);
+    i = j;
+  }
+  shots.forEach((x, i) => { if (x.t1 == null) x.t1 = i + 1 < shots.length ? shots[i + 1].t0 : Math.max(total, x.t0); });
+  return { head: desc.slice(0, ms[0].index), shots };
+}
+// 实测出来的分窗规则：成片 = 窗口 1 整段 + 后面每个窗口在上一个窗口结束之后的部分。
+// 每段里写的秒数模型不太认，它会把一段里列出的镜头全部按顺序演进自己新生成的那部分，
+// 所以每段只写这个窗口新出现的镜头；第 2 段起开头一句「接着上一段原样延续」（对应带过来的重叠帧）
+function winPlan(frames, wf, wo, cutSec) {
+  const wins = winList(frames, wf, wo), end = cutSec ? Math.min(cutSec, frames / FPS) : frames / FPS;
+  return wins.map((w, k) => ({ a: (k ? wins[k - 1][1] : 0) / FPS, b: Math.min(w[1], frames) / FPS })).map(x => ({ a: Math.min(x.a, end), b: Math.min(x.b, end) }));
+}
+function splitByShots(prompt, frames, wf, wo) {
+  if (!prompt || prompt.includes('||')) return null;
+  const wins = winList(frames, wf, wo); if (wins.length < 2) return null;
+  const total = frames / FPS, W = wf / FPS, C = wo / FPS, f2 = x => x.toFixed(2);
+  const mmss = x => `${String(Math.floor(x / 60)).padStart(2, '0')}:${(x % 60).toFixed(3).padStart(6, '0')}`;
+  // 六段式按段名切开；没有段名就整段当画面描述
+  const re = new RegExp(`^(${SEC_NAMES.join('|')})\\s*:\\s*$`, 'gm'), parts = []; let last = 0, name = null, m;
+  while ((m = re.exec(prompt))) { if (m.index > last || name !== null) parts.push([name, prompt.slice(last, m.index)]); name = m[1]; last = m.index + m[0].length; }
+  parts.push([name, prompt.slice(last)]);
+  const di = parts.findIndex(x => x[0] === 'detailed_description');
+  const { head, shots } = shotsOf(di >= 0 ? parts[di][1] : prompt, total);
+  if (!shots.length) return null;
+  // 每个镜头只放进一段：开始时间落在哪个窗口新生成的范围里就归哪段；台词跟着镜头走，自然只说一次
+  const own = wins.map((w, k) => [(k ? wins[k - 1][1] : 0) / FPS, w[1] / FPS]);
+  const segOf = t => { for (let k = own.length - 1; k > 0; k--) if (t >= own[k][0] - 0.05) return k; return 0; };
+  const groups = own.map(() => []); shots.forEach(x => groups[segOf(x.t0)].push(x));
+  const timed = (x, l0, l1) => x.kind === 'range' ? x.body.slice(0, x.at) + `${f2(l0)}–${f2(l1)} ${x.unit}` + x.body.slice(x.at + x.len)
+    : x.kind === 'at' ? x.body.slice(0, x.at) + (l0 < 0.05 ? '' : `At ${mmss(l0)}, `) + x.body.slice(x.at + x.len) : x.body;
+  return own.map(([a, b], k) => {
+    const g = groups[k], keep = [];
+    // 窗口里的时间：第 1 段照原样；后面的段把新镜头排在重叠帧之后，铺满到窗口结尾
+    const a2 = k && g.length ? Math.max(a, g[0].t0) : a, b2 = g.length ? Math.min(b, g[g.length - 1].t1) : b;
+    const map = t => k ? C + (Math.min(t, b2) - a2) * (W - C) / Math.max(0.01, b2 - a2) : Math.min(t, W);
+    if (k) keep.push(`[Shot 0] ${shots[0].kind === 'range' ? `0.00–${f2(C)} ${shots[0].unit}，` : ''}接着上一段的画面原样延续，不加新动作，没有人说话。\n`);
+    g.forEach((x, i) => keep.push(timed(x, map(x.t0), i === g.length - 1 ? W : map(x.t1)).trimEnd() + '\n'));
+    if (!g.length) keep.push('[Shot +] 继续当前这个镜头，人物保持穿着、位置和情绪，动作自然延续，不切回前面的镜头，不说新的台词。\n');
+    const only = g.length ? `这一段只演 ${g.map(x => 'Shot ' + x.n).join('、')}；别的镜头在其他段里，这里不要演，也不要重复前面演过的镜头和台词。` : '这一段不加新镜头，也不要重复前面演过的镜头和台词。';
+    const desc = head + keep.join('');
+    if (di < 0) return (only + '\n' + desc).trim();
+    return parts.map(([n, c], i) => (n ? n + ':' : '') + (i === di ? desc : n === 'summary' ? c.replace(/\s*$/, '\n' + only + '\n\n') : c)).join('').trim();
+  }).join('\n || \n');
+}
+// 分窗改写模板：带上这条视频的窗口时间和提示词，复制给别的 AI 改写
+function winTemplate(frames, wf, wo, cutSec) {
+  const pl = winPlan(frames, wf, wo, cutSec), n = pl.length, W = wf / FPS, C = wo / FPS, f2 = x => x.toFixed(2);
+  const sec = pl[n - 1].b;
+  const lines = pl.map((p, k) => `- 第 ${k + 1} 段：成片 ${f2(p.a)}–${f2(p.b)} 秒（${k ? '新内容' : '共'}约 ${(p.b - p.a).toFixed(1)} 秒）`).join('\n');
+  return `请帮我把下面的视频提示词改写成「分窗口」格式。这是给 MiniMax H3 视频模型（tela 长视频分窗口）用的，请严格按下面的规则改写。
+
+【这条视频怎么分】
+成片共 ${+sec.toFixed(2)} 秒，分成 ${n} 个窗口，每个窗口单独读一段提示词：
+${lines}
+
+【改写规则】
+1. 一共写 ${n} 段，段与段之间用单独一行的 || 隔开，段数必须正好是 ${n}。
+2. 每段都是完整的六段式：subject_definitions、summary、retention_analysis、detailed_description、overall_soundscape、non_diegetic_music。人物和场景的定义每段都要写全（哪怕这一段里没出场），<Picture n>、<Subject n>、(S1)/(S2) 这些编号全片保持一致。
+3. 把我的提示词里的镜头按成片时间分给各段：镜头开始的时间落在哪一段的范围里，就放进哪一段。每个镜头只放进一段。
+4. 第 1 段照常写，镜头时间从 0.00 秒排到 ${f2(W)} 秒。
+5. 从第 2 段起，detailed_description 的第一个镜头固定写成：
+   [Shot 1] 0.00–${f2(C)} 秒，接着上一段的画面原样延续，不加新动作，没有人说话。
+   后面只写这一段新出现的镜头，编号接着往下排，时间从 ${f2(C)} 秒排到 ${f2(W)} 秒。
+6. 不要重写前面段里已经出现过的镜头、服装、动作或台词。模型会把一段里列出的镜头全部演一遍：写了旧镜头就会重播，旧台词会再说一遍。
+7. 每句台词只在一段里出现。新内容不到 2 秒的那一段，只放一个镜头。
+8. 每段的 summary 和 overall_soundscape 只写这一段里的画面和声音。
+9. 只输出改写好的提示词本身，不要解释。
+
+【格式示例】（只示意结构，省略号处按我的提示词填）
+subject_definitions:
+<Subject 1> 是……（人物 1 的定义，每段都写全）
+<Subject 2> 是……（人物 2 的定义，这一段没出场也要写）
+<Subject 3> 是……（场景的定义）
+
+summary:
+……（只写第 1 段里发生的事）
+
+retention_analysis:
+……
+
+detailed_description:
+……（画质、布光、景别这些全片通用的要求）
+[Shot 1] 0.00–……秒，……
+[Shot 2] ……–${f2(W)} 秒，……<Subject 1> (S1) 说：<d>[Chinese] ……</d>
+
+overall_soundscape:
+……（只写第 1 段里的声音）
+
+non_diegetic_music:
+N/A.
+||
+subject_definitions:
+（和第 1 段一样，全部写全）
+
+summary:
+……（只写第 2 段里新发生的事）
+
+retention_analysis:
+……
+
+detailed_description:
+……（全片通用的要求，和第 1 段一样）
+[Shot 1] 0.00–${f2(C)} 秒，接着上一段的画面原样延续，不加新动作，没有人说话。
+[Shot 2] ${f2(C)}–……秒，……（这一段新出现的镜头）
+[Shot 3] ……–${f2(W)} 秒，……
+
+overall_soundscape:
+……（只写第 2 段里的声音）
+
+non_diegetic_music:
+N/A.${n > 2 ? `
+||
+……（第 3${n > 3 ? `～${n}` : ''} 段和第 2 段的写法一样）` : ''}
+
+【我的提示词】
+我的提示词可能贴在这条消息的这里，也可能在下一条消息里单独发给你。
+- 这里已经有提示词：直接按上面的规则改写。
+- 这里还没有提示词：先只回复一句「规则收到，请发提示词」，不要自己编内容；等我发来提示词后，再按上面的规则改写。之后我再发别的提示词，也都按这套规则改。
+`;
+}
+const TPLS = {};
+async function copyTpl(t) {
+  try { await navigator.clipboard.writeText(t); toast('改写模板已复制：粘贴到 AI 聊天窗口，提示词可以贴在模板最后一起发，也可以下一条再发；改好的结果贴回提示词框', 'info', 6500); }
+  catch (e) { openText('分窗改写模板', t); }
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-copytpl]'); if (!b) return;
+  const k = b.dataset.copytpl, s = S();
+  copyTpl(k === 'cur' ? winTemplate(refFrames(), +s.winFrames, +s.winOverlap || 0, TABS[tab].image ? 0 : s.sec) : TPLS[k] || '');
+});
+// 生成前检查：分窗口而且没有参考视频带节奏的，提示词要用 || 分成和窗口一样多的段；没分好就弹窗，点了才继续。
+// 提示词里有 [Shot n] 的，可以一键按镜头时间拆好再生成。返回 false = 不生成
+async function askWinSplit(jobs, name) {
+  const isV = p => /\.(mp4|mov|mkv|webm|avi|m4v)(:|$)/i.test(p);
+  const bad = [];
+  for (const j of jobs) {
+    const r = j.request || {};
+    if (!(+r.window_frames > 0 && +r.frames > +r.window_frames) || r.canvas || (r.refs || []).some(isV)) continue;
+    const w = winList(+r.frames, +r.window_frames, +r.window_overlap || 0), p = r.prompt || '';
+    const n = p.includes('||') ? p.split('||').length : 1;
+    if (n !== w.length) bad.push({ j, w, n, shots: n === 1 && hasShots(p) ? [...p.matchAll(SHOT_RE)].length : 0 });
+  }
+  if (!bad.length) return true;
+  const single = bad.length === 1 && !bad[0].j.chain, canSplit = bad.some(b => b.shots);
+  const ov = ((+bad[0].j.request.window_overlap || 0) / FPS).toFixed(1);
+  const state = b => b.n > 1 ? `写了 <b>${b.n} 段</b>，和窗口数对不上` : '<b>没有用 || 分段</b>';
+  bad.forEach((b, i) => { const r = b.j.request; TPLS['w' + i] = winTemplate(+r.frames, +r.window_frames, +r.window_overlap || 0, b.j.cut); });
+  const rows = bad.map((b, i) => `<div class="ws-row">${single ? '' : `<div class="ws-h"><b class="ws-n">${esc(name(b.j))}</b><span>${b.w.length} 个窗口 · ${state(b)}</span><span class="grow"></span><button class="gbtn ws-cp" data-copytpl="w${i}">${ic('doc', 's')}复制这块的模板</button></div>`}
+    <div class="ws-wins">${winPlan(+b.j.request.frames, +b.j.request.window_frames, +b.j.request.window_overlap || 0, b.j.cut).map(({ a, b: c }, i) => `<i title="窗口 ${i + 1} 在成片里占 ${a.toFixed(2)}–${c.toFixed(2)} 秒">窗口 ${i + 1}<em>${a.toFixed(1)}–${c.toFixed(1)} 秒</em></i>`).join('')}</div></div>`).join('');
+  const html = `<div class="ws">
+    <p class="ws-lead">${single ? `这条视频会分成 <b>${bad[0].w.length} 个窗口</b>，提示词${state(bad[0])}。` : `下面 ${bad.length} 块会分窗口，提示词没有按窗口分段。`}</p>
+    ${rows}
+    <p class="ws-why"><b class="warn">不分段的后果：</b>tela 每个窗口只读一段提示词。没分段时每个窗口都拿到整段，<b>会从头再演一遍，看起来像在循环</b>。</p>
+    <p class="ws-how"><b>怎么写：</b>用 <code>||</code> 分成和窗口一样多的段，每段一个完整的六段式。第 2 段起，开头一句「接着上一段的画面原样延续」（约 ${ov} 秒），后面<b>只写这个窗口新出现的镜头</b>。前面演过的镜头和台词不要再写，写了会重播。</p>
+    <div class="ws-tpl"><div class="t"><b>${ic('spark', 's')}让 AI 帮你改</b><span>复制改写模板（已经带上这条视频的窗口时间），粘贴到 ChatGPT、Claude、DeepSeek 这类 AI 聊天窗口，提示词可以贴在模板最后一起发，也可以下一条再发，把改好的结果贴回提示词框。</span></div>${single ? `<button class="gbtn ws-cp big" data-copytpl="w0">${ic('doc', 's')}复制模板</button>` : ''}</div>
+    ${canSplit ? `<p class="ws-shot">${single ? `提示词里有 <b>${bad[0].shots} 个 [Shot n]</b>` : '有的块里写了 <b>[Shot n]</b>'}，也可以<b>按镜头时间自动分好</b>：每个镜头只放进一个窗口，台词只说一次。</p>` : ''}
+  </div>`;
+  const ans = await askBox('提示词要按窗口分段', { html, cls: 'ws-box', ok: '照样生成', cancel: '回去改', extra: canSplit ? '按 Shot 分割并生成' : '' });
+  if (ans !== 'extra') return ans === true;
+  let done = 0;
+  for (const b of bad) {
+    const r = b.j.request, sp = b.shots ? splitByShots(r.prompt, +r.frames, +r.window_frames, +r.window_overlap || 0) : null;
+    if (sp) { r.prompt = sp; done++; }
+  }
+  if (single && done && !bad[0].j.chain) { S().prompt = bad[0].j.request.prompt; save(); renderComposer(); }
+  toast(`已按 Shot 分成每个窗口一段${single ? '，提示词框里是分好的内容' : `（${done} 块）`}`, 'info', 4500);
+  return true;
+}
+// 选的是整秒；H3 只能生成 17k+5 帧，实际按向上取整的帧数生成，出片后再裁回选的秒数
+const durLabel = sec => `${sec} 秒<small title="H3 只能生成 17k+5 帧：按 ${framesFor(sec)} 帧（${(framesFor(sec) / FPS).toFixed(2)} 秒）生成，出片后裁到 ${sec} 秒">生成 ${framesFor(sec)} 帧 · 裁到 ${sec} 秒</small>`;                                   // 超过 15 秒（362 帧）自动打开长视频分窗口
 const framesFor = sec => VALID.find(v => v >= sec * FPS - 0.5) || MAXF;
 const trimFrames = v => { const { s, e } = trimOf(v); return framesFor(e - s); };
 const cutLen = v => { const { s, e } = trimOf(v); return Math.min(e - s, MAXF / FPS); };
@@ -112,7 +327,7 @@ const TABS = {
     slots: [
       { key: 'pics', label: '人物图', kind: 'image', multi: true, tip: '按顺序对应 <Picture 1>、<Picture 2>…，可放全身图 + 脸部特写' },
       { key: 'video', label: '参考视频', kind: 'video', tip: '动作来源，对应 <Video 1>。可以只截其中一段' },
-      { key: 'vids', label: '附加参考视频', kind: 'video', optional: true, multi: true, max: 3, needNew: true, tip: '可选，最多 3 段，按顺序对应 <Video 2>、<Video 3>、<Video 4>。可以一段给动作、一段给场景和镜头；时长跟中间那段参考视频走' },
+      { key: 'vids', label: '附加参考视频', kind: 'video', optional: true, multi: true, max: 3, needNew: true, fold: true, tip: '可选，最多 3 段，按顺序对应 <Video 2>、<Video 3>、<Video 4>。可以一段给动作、一段给场景和镜头；时长跟中间那段参考视频走' },
       { key: 'mask', label: '重绘遮罩', kind: 'image', also: 'video', single: true, plain: '遮罩', needNew: true, show: s => (s.inp || {}).mode === 'mask', tip: '白色的地方重画，黑色的地方保留，灰色是过渡。放一张黑白 PNG，或一段和参考视频一样长的黑白视频' },
       { key: 'audio', label: '音频参考', kind: 'audio', optional: true, multi: true, max: 3, tip: '可选，单独提供一段声音', tipMulti: '可选，最多 3 段。按顺序对应 <Audio 1>、<Audio 2>、<Audio 3>，可以给不同的人各配一个音色' },
     ],
@@ -145,7 +360,7 @@ const TABS = {
       { id: 'std25', name: '标准 25 步', desc: '不加 LoRA，Euler 25 步，最稳但慢约 3 倍。', sampler: 'euler', cfg: 1, shift: '6/3', knots: K25 },
       { id: 'default', name: 'tela 默认', desc: '不指定采样参数。' },
     ],
-    ratioAuto: 'omit', ratioAutoName: '跟随', audio: [['generate', '生成声音'], ['none', '无声']], dialogue: true,
+    ratioAuto: 'omit', ratioAutoName: '跟随', audio: [['generate', '生成声音'], ['none', '无声']], window: true, dialogue: true,
     ph: '描述首帧到尾帧之间发生什么。例：镜头缓慢推近，人物从看向窗外转为看向镜头，光线保持连贯。',
     templates: [
       ['平滑过渡', '镜头从首帧平稳过渡到尾帧，［动作描述］，光线和色调保持连贯，真实画质。'],
@@ -201,7 +416,7 @@ const DEF = tab => {
   t.slots.forEach(s => assets[s.key] = []);
   return {
     assets, prompt: '', neg: '', showNeg: false, ckpt: '', preset: t.presets[0].id, loras: [],
-    ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), tier: 4, side: 736, frames: 73,
+    ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), tier: 4, side: 736, sec: 3, frames: 73,
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
     ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
@@ -229,6 +444,10 @@ function fillState(t, src) {
   if (s.preset === 'pika6') { s.preset = 'turbo8'; (s.plora = s.plora || {})['turbo8:0'] = PIKA_FILE; }
   // 以前是按文件名猜是不是 pika，现在是开关：老的存档里已经换成 pika 的，开关算开着
   if (s.pika === undefined) s.pika = /pika_h3_flex/i.test((s.plora || {})['turbo8:0'] || '');
+  // 时长按整秒选：老存档只有帧数，换算成最接近的秒数；帧数总是由秒数向上取到 H3 能接受的 17k+5
+  if (src && src.sec == null && src.frames) s.sec = Math.round(src.frames / FPS);
+  s.sec = clamp(Math.round(+s.sec || 3), 1, 60);
+  s.frames = framesFor(s.sec);
   return s;
 }
 function loadState() {
@@ -376,9 +595,10 @@ function renderAssets() {
         + ups.map(u => `<div class="acard up"><div class="ic">${ic('music')}</div><div class="t"><b>上传中 ${u.pct}%</b></div></div>`).join('')
         + (room > 0 ? `<button class="aadd" data-add="${sl.key}" title="再加一段音频参考">${ic('plus', 's')}再加一段 · 还能放 ${room} 段</button>` : '') + '</div>';
     }
-    return `<div class="slot"><div class="slot-head"><span class="name">${sl.label}</span>${sl.optional ? '<span class="opt">可选</span>' : ''}
-      <span class="grow"></span>${tkLabel ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${body}
-      ${sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(slotMulti(sl) && sl.tipMulti || sl.tip)}</div>` : ''}</div>`;
+    // 可折叠的素材格（附加参考视频）：默认收起，点标题展开；放了素材的一直展开
+    const folded = sl.fold && !items.length && !ups.length && !FOLD_OPEN.has(tab + ':' + sl.key);
+    return `<div class="slot ${sl.fold ? 'foldable' : ''} ${folded ? 'folded' : ''}"><div class="slot-head" ${sl.fold ? `data-fold="${sl.key}" title="${folded ? '点击展开' : '点击收起'}"` : ''}>${sl.fold ? `<span class="fold-ic">${ic('chevR', 's')}</span>` : ''}<span class="name">${sl.label}</span>${sl.optional ? '<span class="opt">可选</span>' : ''}
+      <span class="grow"></span>${tkLabel && !folded ? `<span class="tokpill">${tkLabel}</span>` : ''}</div>${folded ? '' : body + (sl.tip && !(sl.kind === 'video' && items.length) ? `<div class="tip">${esc(slotMulti(sl) && sl.tipMulti || sl.tip)}</div>` : '')}</div>`;
   }).join('') + (tab === 'ref' ? `<div class="slot"><div class="slot-head"><span class="name">分镜 md</span><span class="opt">可选</span></div>
       ${MDM ? `<div class="acard mdcard" data-mdzone="1"><div class="ic">${ic('doc')}</div><div class="t"><b title="${esc(MDM.name)}">${esc(MDM.name)}</b><span>${MDM.md.blocks.length} 个分镜块${MDM.md.aspect ? ' · 画幅 ' + MDM.md.aspect : ''}</span></div>
           <button class="mini-x" data-mdre="1" title="重新读取：md 文件在外面改过之后点一下">${ic('redo', 's')}</button><button class="mini-x" data-mdpick="1" title="换一个 md 文件">${ic('folder', 's')}</button><button class="mini-x" data-mdout="1" title="退出分镜 md">${ic('x', 's')}</button></div>`
@@ -409,7 +629,7 @@ function guidePane(x, sl, note) {
     ${up ? `<div class="drop gdrop"><div class="big">${ic('video')}</div><div><b>上传中 <span id="gUp">${up.pct}%</span></b></div></div>`
       : `<div class="drop gdrop" data-drop="${sl.key}" data-add="${sl.key}"><div class="big">${ic('video')}</div>
         <div><b>拖入或点击上传参考视频</b><br><small>动作、镜头和声音都跟着它走，可以只截取其中一段 · <u data-lib="${sl.key}">从素材库选</u></small></div></div>`}</div>`;
-  const m = x.meta || {}, { s, e, d } = trimOf(x), len = e - s, fr = framesFor(len, d - s), warn = len > 15.05;
+  const m = x.meta || {}, { s, e, d } = trimOf(x), len = e - s, fr = framesFor(len, d - s), warn = fr > singleMaxF() && !S().winOn;
   return `<div class="pane gpane" data-drop="${sl.key}"><div class="pane-label"><i></i>参考视频 · ${s.toFixed(1)}–${e.toFixed(1)}s${note ? ` · <em>${note}</em>` : ''}</div>
     <div class="gbox">${playerHtml(fileUrl(x.path), `data-guide ${x.poster ? `poster="${fileUrl(x.poster)}"` : ''} muted`)}</div>
     <div class="gtrim trim">
@@ -428,7 +648,7 @@ function guidePane(x, sl, note) {
         <span class="grow"></span>
         <button class="xbtn" data-add="${sl.key}" title="换一段参考视频">更换</button><button class="xbtn" data-rm="${sl.key}:0" title="移除参考视频">移除</button>
       </div>
-      ${warn ? `<div class="trim-note warn">${ic('alert', 's')}<span>${len > MAXF / FPS + 0.05 ? `一次最长 ${MAXF / FPS} 秒，只会生成选区的前 ${MAXF / FPS} 秒。` : ''}超过 15 秒，建议在「长视频」里打开分窗口${S().winOn ? '（已打开）' : ''}</span></div>` : ''}
+      ${warn ? `<div class="trim-note warn">${ic('alert', 's')}<span>${len > MAXF / FPS + 0.05 ? `一次最长 ${MAXF / FPS} 秒，只会生成选区的前 ${MAXF / FPS} 秒。` : ''}${winWarnText()}</span></div>` : ''}
     </div></div>`;
 }
 function dropHtml(sl, small) {
@@ -440,7 +660,7 @@ function dropHtml(sl, small) {
 function videoCard(x, sl) {
   const m = x.meta || {}, { s, e, d } = trimOf(x);
   const len = e - s, fr = framesFor(len, d - s);
-  const warn = len > 15.05;
+  const warn = framesFor(len) > singleMaxF() && !S().winOn;
   return `<div class="vcard" data-drop="${sl.key}">
     <div class="pv" style="--bg:url('${fileUrl(x.poster)}')"><img src="${fileUrl(x.poster)}" alt=""><span class="tk">Video 1</span><button class="rm" data-rm="${sl.key}:0">${ic('x', 's')}</button></div>
     <div class="nm">${esc(x.name)}</div>
@@ -458,7 +678,7 @@ function videoCard(x, sl) {
         <label>结束<input type="number" step="0.1" min="0" data-tn="e" value="${e.toFixed(1)}"></label>
         <button class="sq" data-tn-all="1" title="用整段" style="height:28px;width:28px;border-radius:8px">${ic('max', 's')}</button>
       </div>
-      <div class="trim-note ${warn ? 'warn' : ''}">${warn ? ic('alert', 's') + `<span>超过 15 秒，建议在「长视频」里打开分窗口${S().winOn ? '（已打开）' : ''}</span>`
+      <div class="trim-note ${warn ? 'warn' : ''}">${warn ? ic('alert', 's') + `<span>${winWarnText()}</span>`
       : ic('info', 's') + `<span>只把选中的 ${len.toFixed(1)} 秒交给 tela，原视频不动</span>`}</div>
     </div></div>`;
 }
@@ -505,6 +725,13 @@ function seekGuide(t) {
 
 const ACCEPT = { image: 'image/*', video: 'video/*', audio: 'audio/*' };
 let pickTarget = null;
+const FOLD_OPEN = new Set(JSON.parse(localStorage.getItem('h3tela_fold') || '[]'));
+document.addEventListener('click', e => {
+  const h = e.target.closest('[data-fold]'); if (!h || e.target.closest('.tokpill')) return;
+  const k = tab + ':' + h.dataset.fold;
+  if (!FOLD_OPEN.delete(k)) FOLD_OPEN.add(k);
+  localStorage.setItem('h3tela_fold', JSON.stringify([...FOLD_OPEN])); renderAssets();
+});
 function pick(slot) {
   const sl = TABS[tab].slots.find(x => x.key === slot); if (!sl) return;
   pickTarget = slot;
@@ -667,7 +894,7 @@ function renderComposerBar() {
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
   const g = tab === 'ref' && guideOf();
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
-  const durS = mdP ? mdP.len : g ? cutLen(g) : s.frames / FPS;
+  const durS = mdP ? mdP.len : g ? cutLen(g) : s.sec;
   const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio;
   const pic = t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
@@ -943,17 +1170,17 @@ function templateMenu(anchor) {
   menu(r.left, r.top - 8, items, true);
 }
 // 本页自己的确认 / 输入弹窗，代替浏览器自带的 confirm、prompt。返回 Promise：确认是 true（带输入框时是输入的文字），取消是 false
-function askBox(title, { sub = '', ok = '确定', cancel = '取消', danger = false, input = null, placeholder = '' } = {}) {
+function askBox(title, { sub = '', html = '', cls = '', extra = '', ok = '确定', cancel = '取消', danger = false, input = null, placeholder = '' } = {}) {
   return new Promise(res => {
     const el = document.createElement('div'); el.className = 'ask';
-    el.innerHTML = `<div class="ask-box mini" role="dialog" aria-modal="true"><h3>${esc(title)}</h3>${sub ? `<p>${esc(sub)}</p>` : ''}
+    el.innerHTML = `<div class="ask-box mini ${cls}" role="dialog" aria-modal="true"><h3>${esc(title)}</h3>${sub ? `<p>${esc(sub)}</p>` : ''}${html}
       ${input !== null ? `<input class="ask-in" value="${esc(input)}" placeholder="${esc(placeholder)}" maxlength="40">` : ''}
-      <div class="ask-foot"><button class="gbtn" data-k="x">${esc(cancel)}</button><button class="gbtn ask-ok ${danger ? 'danger' : ''}" data-k="ok">${esc(ok)}</button></div></div>`;
+      <div class="ask-foot"><button class="gbtn" data-k="x">${esc(cancel)}</button>${extra ? `<span class="grow"></span><button class="gbtn" data-k="ok">${esc(ok)}</button><button class="gbtn ask-ok" data-k="extra">${esc(extra)}</button>` : `<button class="gbtn ask-ok ${danger ? 'danger' : ''}" data-k="ok">${esc(ok)}</button>`}</div></div>`;
     const inp = () => $('.ask-in', el);
     const done = v => { el.remove(); removeEventListener('keydown', key, true); res(v); };
     const yes = () => done(input !== null ? inp().value.trim() || false : true);
     const key = e => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); done(false); } else if (e.key === 'Enter' && !e.isComposing) { e.stopPropagation(); e.preventDefault(); yes(); } };
-    el.onclick = e => { const b = e.target.closest('[data-k]'); if (e.target === el || (b && b.dataset.k === 'x')) return done(false); if (b) yes(); };
+    el.onclick = e => { const b = e.target.closest('[data-k]'); if (e.target === el || (b && b.dataset.k === 'x')) return done(false); if (b && b.dataset.k === 'extra') return done('extra'); if (b) yes(); };
     addEventListener('keydown', key, true);
     document.body.appendChild(el);
     if (input !== null) { inp().focus(); inp().select(); } else $('.ask-ok', el).focus();
@@ -1020,10 +1247,9 @@ function renderInspector() {
   } else if (tab === 'ref' && guideOf()) {
     /* 时长跟参考视频里选中的片段走，在时间轴上看 */
   } else {
-    const idx = Math.max(0, VALID.indexOf(s.frames));
-    h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${secs(s.frames / FPS)}<small>${s.frames} 帧</small></span></div>
-      <input type="range" min="0" max="${VALID.length - 1}" step="1" value="${idx}" id="durR"><div class="ticks num at">${[0.9, 5, 10, 15, 20, 25].map(t => { const i = VALID.reduce((b, v, k) => Math.abs(v - t * FPS) < Math.abs(VALID[b] - t * FPS) ? k : b, 0); return `<span style="left:${i / (VALID.length - 1) * 100}%">${t}s</span>`; }).join('')}</div>
-      ${s.frames > 362 ? `<div class="hint warn">超过 15 秒建议在「长视频」里打开分窗口。</div>` : ''}</div>`;
+    h += `<div class="f"><div class="lb">时长<span class="val num" id="durVal">${durLabel(s.sec)}</span></div>
+      <input type="range" min="1" max="60" step="1" value="${s.sec}" id="durR"><div class="ticks num at">${[5, 10, 15, 20, 30, 45, 60].map(t => `<span style="left:${(t - 1) / 59 * 100}%">${t}s</span>`).join('')}</div>
+      ${s.frames > singleMaxF() ? (!T.window ? `<div class="hint warn">超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒），可能会失败。</div>` : s.winOn ? `<div class="hint">已打开「长视频分窗口」，分段生成。</div>` : `<div class="hint warn">${winWarnText()}。</div>`) : ''}</div>`;
   }
   h += `</div>`;
   // —— 生成
@@ -1043,11 +1269,10 @@ function renderInspector() {
   h += inpaintSec();
   // —— 长视频
   if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
-    ${s.winOn ? `<div class="row" style="margin-bottom:6px"><label class="f" style="flex:1;margin:0"><div class="lb">窗口帧数</div><input class="inp num" type="number" id="winF" value="${s.winFrames}"></label>
-      <label class="f" style="flex:1;margin:0"><div class="lb">重叠帧数</div><input class="inp num" type="number" id="winO" value="${s.winOverlap}"></label></div>
-      <div class="hint">按 tela 文档默认 141 / 39。${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准，会自动用平均融合。' : '分段生成后融合，显存不涨。'}</div>
-      ${isNew() ? `<div class="f" style="margin:12px 0 0"><div class="lb">窗口衔接</div><div class="seg">${[['', '自动'], ['average', '平均'], ['pin', '接续'], ['warmup', '预热']].map(([v, n]) => `<button data-wblend="${v}" class="${(s.winBlend || '') === v ? 'on' : ''}">${n}</button>`).join('')}</div>
-        <div class="hint">${{ '': '自动：有参考视频用「平均」，没有用「接续」。', average: '平均：各窗口一起算，重叠的地方取平均。有参考视频锁着节奏时用。', pin: '接续：一段接一段生成，前一段的结尾当下一段的开头，接缝不重影，适合说话。', warmup: '预热：前几步按顺序接着算，后面再一起融合。各段的人物和光线更一致，放了多段音频参考时建议用。' }[s.winBlend || '']}</div></div>` : ''}` : `<div class="hint" style="margin:-6px 0 12px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : '超过约 15 秒再开，分段生成后融合，显存不涨。'}</div>`}</div>`;
+    ${s.winOn ? `<div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num">${s.winFrames} / ${s.winOverlap} 帧</span></div><div class="seg">${WIN_PRESETS.map(([f, n]) => { const big = f > singleMaxF(); return `<button data-wpre="${f}" class="${+s.winFrames === f && +s.winOverlap === WIN_OV ? 'on' : ''}" ${big ? 'disabled title="当前显存一次出不了这么长，用不了这一档"' : `title="${f} 帧一个窗口，约 ${(f / FPS).toFixed(1)} 秒"`}>${n}<small>${(f / FPS).toFixed(0)} 秒</small></button>`; }).join('')}</div>
+      <div class="hint">窗口越大，接缝越少、前后越连贯，但更吃显存。默认是 tela 文档里的 141 帧。${tab === 'ref' ? '人物替换开启分窗口，动作更加精准。' : ''}</div>
+      <div class="wtpl"><button class="gbtn" data-copytpl="cur">${ic('doc', 's')}复制分窗改写模板</button><span>贴到 AI 聊天窗口，让它把提示词改成分窗格式</span></div>
+      <div class="hint">照着参考视频换人（简单的人物替换）不用分段提示词；镜头、动作、台词前后有变化的多图参考生视频、首尾帧和文生视频才需要。</div></div>` : `<div class="hint" style="margin:-6px 0 12px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div>`}</div>`;
   // —— 高级
   h += `<details class="adv sec" data-s="adv" open><summary>${ic('chevR', 's')}高级 · 留空跟随预设</summary>
     <div class="f"><div class="lb">采样器</div>${isNew()
@@ -1094,17 +1319,19 @@ function bindInspector() {
     else if (d.audio) s.audio = d.audio;
     else if (d.fblur !== undefined) s.faceBlur = d.fblur;
     else if (d.sampler !== undefined) s.sampler = d.sampler;
-    else if (d.wblend !== undefined) s.winBlend = d.wblend;
+    else if (d.wpre !== undefined) { s.winFrames = +d.wpre; s.winOverlap = WIN_OV; }
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
     else return;
     save(); renderInspector(); renderComposerBar(); if (d.ratio || d.side || b.id === 'winT' || d.inp !== undefined) renderAssets();
   });
+  // 时长滑块松手后刷新提示：超过显存一次能生成的长度、又没开分窗口时提醒一下（拖动中不重画，免得滑块被打断）
+  box.addEventListener('change', e => { if (e.target.id !== 'durR') return; renderInspector(); renderComposerBar(); tipWin(); });
   box.addEventListener('input', e => {
     const el = e.target, s = S();
     if (el.type === 'range') rangeFill(el);
-    if (el.id === 'durR') { s.frames = VALID[+el.value]; $('#durVal').innerHTML = `${secs(s.frames / FPS)}<small>${s.frames} 帧</small>`; save(); }
+    if (el.id === 'durR') { s.sec = +el.value; s.frames = framesFor(s.sec); $('#durVal').innerHTML = durLabel(s.sec); save(); }
     if (el.dataset.lstr !== undefined) { s.loras[+el.dataset.lstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
     if (el.dataset.rstr !== undefined) { s.refmods[+el.dataset.rstr].strength = +el.value; el.nextElementSibling.textContent = (+el.value).toFixed(2); save(); }
     if (el.id === 'inpD') { inpOf(s).denoise = +el.value; $('#inpDV').textContent = (+el.value).toFixed(2); save(); }
@@ -1115,8 +1342,6 @@ function bindInspector() {
     if (el.id === 'seed') s.seed = parseInt(el.value) || 0;
     if (el.id === 'inpG') inpOf(s).grow = clamp(parseInt(el.value) || 0, 0, 256);
     if (el.id === 'inpF') inpOf(s).feather = clamp(parseInt(el.value) || 0, 0, 256);
-    if (el.id === 'winF') s.winFrames = parseInt(el.value) || 141;
-    if (el.id === 'winO') s.winOverlap = parseInt(el.value) || 0;
     if (el.id === 'steps') s.steps = el.value === '' ? '' : parseInt(el.value);
     if (el.id === 'samplerSel') { s.sampler = el.value; save(); renderInspector(); }
     if (el.id === 'cfg') s.cfg = el.value === '' ? '' : +el.value;
@@ -1537,17 +1762,19 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   const sz = currentSize(); if (sz.size) req.size = sz.size;
   if (!T.image) req.frames = o ? (g ? trimFrames(g) : framesFor(o.len)) : refFrames();
   if (o && !g && req.frames / FPS - o.len > 0.02) cut = +o.len.toFixed(3);
+  if (!o && !g && !T.image && req.frames / FPS - s.sec > 0.02) cut = s.sec;     // 选的整秒数比生成的帧短：出片后裁回去
   if (T.audio) req.audio = (o && o.audio) || s.audio;
   if (req.audio === 'forced' && Math.min((s.assets.audio || []).length, 3) > 1 && slotMulti(T.slots.find(x => x.key === 'audio') || {})) req.audio = 'generate';   // 多段音频参考时 tela 不接受原片声音
   if (g && nVids && req.audio === 'forced' && !(s.assets.audio || []).length) req.audio = 'generate';   // 多段参考视频：tela 不知道该照搬哪一段的声音
   if (!g && req.audio === 'forced' && (o || !(s.assets.audio || []).length)) req.audio = 'generate';   // 没有参考视频（也没放音频参考）就没有原声可用，tela 会直接报错；改成生成声音
+  // 分镜 md 的块：写了 @continue / 不分段就照写的来；没写的跟页面上的开关
   if (T.window && (o && o.win != null ? o.win : s.winOn)) { req.window_frames = +((o && o.winFrames) || s.winFrames); req.window_overlap = +((o && o.winOverlap) || s.winOverlap); }
   const sampler = s.sampler || pr.sampler; if (sampler) req.sampler = sampler;
   const cfg = s.cfg !== '' ? s.cfg : pr.cfg; if (cfg !== undefined && cfg !== '') req.cfg = +cfg;
   // tela 分窗口时不支持 CFG 大于 1：片段比一个窗口长就固定用 1
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
-  if (req.window_frames && isNew()) { const wb = MULTISTEP.includes(sampler) ? 'pin' : (s.winBlend || ''); if (wb) req.window_blend = wb; }
+  if (req.window_frames && isNew()) { const wb = MULTISTEP.includes(sampler) ? 'pin' : '';  /* 衔接方式用 tela 默认（自动）；多步采样器只能用接续 */ if (wb) req.window_blend = wb; }
   if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
   else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
@@ -1571,6 +1798,7 @@ async function submit() {
   armSound();
   let jobs;
   try { jobs = buildJobs(); } catch (e) { return toast(e.message, 'err'); }
+  if (!(await askWinSplit(jobs, () => ''))) return;
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。tela 只能加载剪枝版，点下面的模型按钮换一个带 pruned 的。`, 'err', 7000);
   if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -1598,6 +1826,7 @@ function estimate(job) {
 }
 function renderStatus() {
   const st = STATUS, t = st.tela || {}, cur = st.current, g = st.gpu || {};
+  if (g.mem_total && g.mem_total !== GPU_MB) { GPU_MB = g.mem_total; if ($('#durR') || $('#track')) { renderInspector(); renderAssets(); } }
   let cls = t.state, txt;
   const chOf = j => j && j.chain ? `分镜 ${j.chain.n} · 第 ${j.chain.index + 1}/${j.chain.total} 块` : '';
   if (cur) { cls = 'busy'; txt = `生成中 · ${chOf(cur) || TABS[cur.tab].short}` + (st.queue.length ? ` · 排队 ${st.queue.length}` : ''); }
@@ -1636,11 +1865,15 @@ function renderStatus() {
     else if (cur.stage === '截取视频') eta = '用 ffmpeg 截取片段';
     else if (cur.stage === '脸部模糊') eta = '逐帧找脸并模糊';
     else eta = '第一次跑这种设置，暂无预估';
+    // 分窗口：tela 日志里的 window_step 告诉我们在跑第几个窗口、第几步
+    const WN = cur.win && cur.win[1] > 1 ? cur.win : null;
+    if (WN && WN[0] > 0 && (cur.stage === '采样' || cur.stage === '编码')) stage = '采样';
     const idx = STEPS.indexOf(stage);
     run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
       <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${(STATUS.queue || []).length ? `<button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${(STATUS.queue || []).length + 1}</button>` : ''}</div>
-      <div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct || 30}%"></i></div>
-      <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}</span>`).join('<em></em>')}</div>`;
+      ${WN ? `<div class="run-bar seg" title="分成 ${WN[1]} 个窗口，一段一段生成">${Array.from({ length: WN[1] }, (_, i) => { const k = i + 1, p = idx > 2 || k < WN[0] ? 100 : k === WN[0] ? WN[2] / Math.max(1, WN[3]) * 100 : 0; return `<i class="${k === WN[0] && idx === 2 ? 'cur' : ''}"><u style="width:${p}%"></u><b>窗口 ${k}</b></i>`; }).join('')}</div>`
+        : `<div class="run-bar ${pct == null ? 'indet' : ''}"><i style="width:${pct || 30}%"></i></div>`}
+      <div class="run-steps">${stage === '截取视频' || stage === '脸部模糊' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '采样' && WN && WN[0] ? `<small class="run-win">窗口 ${WN[0]}/${WN[1]} · 第 ${WN[2]}/${WN[3]} 步</small>` : ''}</span>`).join('<em></em>')}</div>`;
     $('#runX').onclick = () => cancelJob(cur.id);
     if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
   } else run.classList.add('hidden');
@@ -2059,6 +2292,8 @@ async function openSettings() {
     <div class="set-col"><b>模型目录</b><span>留空 = 用本程序文件夹里的 models（把模型包解压到那里，结构和 ComfyUI 的 models 一样：diffusion_models、loras、text_encoders、vae…）。也可以填别处的 models 文件夹，比如 ComfyUI 的；文本编码器和 VAE 名字不一样（比如 uncensored 版）会自动认</span><input class="inp" id="s_models" value="${esc(s.models_dir)}" placeholder="${esc(r.own_models || '')}">
       <span class="set-warn" id="s_mwarn" ${modelsNote(r) ? '' : 'hidden'}>${esc(modelsNote(r))}</span></div>
     <div class="set-col"><b>tela 程序</b><span>留空 = 用自带的 bin\\tela.exe</span><input class="inp" id="s_exe" value="${esc(s.tela_exe)}" placeholder="${esc(r.own_tela || '')}"></div>
+    <div class="set-row"><div class="t"><b>显卡</b><span>${(r.gpus || []).length > 1 ? '有多块显卡时选 tela 用哪一块。一次生成只能用一块显卡；换了以后下次启动 tela 时生效。顶上的显卡占用也显示这一块' : '只检测到一块显卡。装了多块显卡时可以在这里选 tela 用哪一块'}</span></div>
+      <div class="ctl"><select class="inp" id="s_gpu" style="width:auto;min-width:160px" ${(r.gpus || []).length > 1 ? '' : 'disabled'}>${(r.gpus || []).length ? r.gpus.map(g => `<option value="${g.index}" ${String(s.gpu || '0') === String(g.index) ? 'selected' : ''}>${g.index}：${esc(g.name)} · ${Math.round(g.mem_total / 1024)} GB</option>`).join('') : '<option value="">没检测到 NVIDIA 显卡</option>'}</select></div></div>
     <div class="set-row"><div class="t"><b>显存上限</b><span>显存不够时限制 tela 占用；5090 用 auto 即可</span></div>
       <div class="ctl"><select class="inp" id="s_vram" style="width:auto;min-width:110px">${['auto', '24gb', '16gb', '12gb', '8gb', '6gb', ...(isNew() ? ['4gb', '3gb'] : []), ...(['auto', '24gb', '16gb', '12gb', '8gb', '6gb', '4gb', '3gb'].includes(s.vram_budget) ? [] : [s.vram_budget])].map(v => `<option value="${v}" ${s.vram_budget === v ? 'selected' : ''}>${v === 'auto' ? '自动' : v.replace('gb', ' GB')}</option>`).join('')}</select></div></div>
     ${isNew() ? `<div class="set-row"><div class="t"><b>GPU 占用上限</b><span>让 tela 生成时别把显卡吃满，留一点给别的程序。会变慢一些；不限最快</span></div>
@@ -2085,6 +2320,8 @@ async function openSettings() {
     <div class="set-row"><div class="t"><b>成片码率</b><span>H.264 的 CRF，数字越小画质越好、文件越大。0 是无损，文件很大，有些播放器和剪辑软件打不开</span></div>
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
     <div class="set-col"><b>额外启动参数</b><span>原样加在 tela serve 后面，例如 --cuda-graph auto</span><input class="inp" id="s_extra" value="${esc(s.extra_args)}" placeholder="可留空"></div>
+    <div class="set-col"><b>tela 缓存位置</b><span>tela 把文本编码器的转换结果、提示词编码，以及内存不够时转存到硬盘的临时分片放在这里，加起来可能有几十 GB。留空 = 默认位置；C 盘空间小就改到别的盘（最好是固态硬盘）。改了以后旧位置的缓存不会自动搬过去，可以用下面的「清理缓存」删掉</span><input class="inp" id="s_cache" value="${esc(s.cache_dir || '')}" placeholder="${esc(r.cache_default || '')}"></div>
+    <div class="set-row"><div class="t"><b>缓存占用</b><span id="s_csum">正在统计…</span></div><div class="ctl"><button class="gbtn" id="s_cclean">${ic('trash', 's')}清理缓存</button></div></div>
     <div class="set-row"><div class="t"><b>出片提醒</b><span>页面在后台时用系统通知提醒</span></div><button class="toggle ${s.notify ? 'on' : ''}" id="s_notify"></button></div>
     <div class="set-foot"><span class="set-saved" id="s_state">改了就自动保存</span><span class="grow"></span>
       <button class="gbtn" id="s_out" title="在资源管理器里打开成片所在的文件夹">${ic('folder', 's')}打开输出文件夹</button></div>
@@ -2092,19 +2329,20 @@ async function openSettings() {
   bindUpdate();
   const segPick = id => $(`#${id} .on`).dataset.v;
   // 改了就存，不用点保存。输入框停手半秒或离开输入框时存；模型目录变了要重新扫描模型
-  let saveT = null, lastDir = s.models_dir;
+  let saveT = null, lastDir = s.models_dir, lastCache = s.cache_dir || '';
   const saveNow = async () => {
     clearTimeout(saveT);
     const st = $('#s_state'); if (!st) return;
     st.textContent = '保存中…'; st.className = 'set-saved';
     try {
-      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), notify: $('#s_notify').classList.contains('on') });
+      const x = await api('/api/settings', { tela_exe: $('#s_exe').value.trim(), models_dir: $('#s_models').value.trim(), vram_budget: $('#s_vram').value, gpu_limit: $('#s_gpul') ? segPick('s_gpul') : undefined, gpu: $('#s_gpu') && !$('#s_gpu').disabled ? $('#s_gpu').value : undefined, text_quant: $('#s_tq') ? segPick('s_tq') : undefined, preload_codecs: segPick('s_pre'), extra_args: $('#s_extra').value.trim(), spark: segPick('s_spark'), crf: +segPick('s_crf'), text_encoder: $('#s_te') ? $('#s_te').value : '', vae_file: $('#s_vaeF') ? $('#s_vaeF').value : '', vae_enc: segPick('s_vaeE'), vae_dec: segPick('s_vaeD'), cache_dir: $('#s_cache').value.trim(), notify: $('#s_notify').classList.contains('on') });
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
         lastDir = SETTINGS.models_dir; CFG = await api('/api/config'); renderInspector(); renderComposerBar();
         const w = $('#s_mwarn'); if (w) { const n = modelsNote(await api('/api/settings')); w.textContent = n; w.hidden = !n; }
       }
+      if ((SETTINGS.cache_dir || '') !== lastCache) { lastCache = SETTINGS.cache_dir || ''; cacheSum(); }
       if ($('#s_state')) { $('#s_state').innerHTML = ic('check', 's') + '已保存'; $('#s_state').className = 'set-saved ok'; }
     } catch (e) { if ($('#s_state')) { $('#s_state').textContent = '没存上：' + e.message; $('#s_state').className = 'set-saved err'; } }
   };
@@ -2136,10 +2374,57 @@ async function openSettings() {
     else if (b.dataset.nogpu) { e.stopImmediatePropagation(); modelBox('这块显卡不支持 int4 解码', 'tela 的 int4 解码只支持 RTX 40 系及更早的显卡，RTX 50 系上选了会启动失败。', '用默认或 int8 即可。', false); }
   }, true));
   $('#s_vram').onchange = () => saveNow();
+  if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
   $$('#s_gpul button, #s_tq button, #s_pre button, #s_spark button, #s_crf button, #s_vaeE button, #s_vaeD button').forEach(b => b.onclick = () => { $$('button', b.parentNode).forEach(x => x.classList.toggle('on', x === b)); saveNow(); });
   $('#s_notify').onclick = e => { e.currentTarget.classList.toggle('on'); saveNow(); };
   ['s_exe', 's_models', 's_extra'].forEach(id => { const el = $('#' + id); el.addEventListener('input', () => { clearTimeout(saveT); saveT = setTimeout(saveNow, 600); }); el.addEventListener('change', saveNow); });
   $('#s_out').onclick = () => api('/api/open_dir', { dir: 'outputs' });
+  $('#s_cache').addEventListener('change', saveNow);       // 只在离开输入框或回车时存：边打字边存会建出半截的文件夹
+  $('#s_cache').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.blur(); });
+  $('#s_cclean').onclick = openCacheClean;
+  cacheSum();
+}
+
+// ================================================================== tela 缓存
+const gb = n => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(n >= 10 * 2 ** 30 ? 0 : 1) + ' GB' : n >= 2 ** 20 ? Math.round(n / 2 ** 20) + ' MB' : n > 0 ? '< 1 MB' : '0';
+async function cacheSum() {
+  const el = $('#s_csum'); if (!el) return;
+  const c = await api('/api/cache').catch(() => null);
+  if (!$('#s_csum')) return;
+  if (!c || !c.ok) { el.textContent = '统计不出来'; return; }
+  const left = c.items.filter(i => i.suggest).reduce((a, i) => a + i.size, 0);
+  el.innerHTML = `共 <i class="csn">${gb(c.total)}</i>${c.free != null ? `，缓存所在的盘还剩 ${gb(c.free)}` : ''}${left ? `；其中 <i class="csn">${gb(left)}</i> 是 tela 留下的临时分片，可以放心删` : ''}`;
+}
+async function openCacheClean() {
+  const c = await api('/api/cache').catch(() => null);
+  if (!c || !c.ok) return toast('缓存统计不出来', 'err');
+  const items = c.items.filter(i => i.size > 0 || i.kind === 'spill');
+  if (!items.length) return toast('没有缓存可以清理', 'ok');
+  const el = document.createElement('div'); el.className = 'ask';
+  const row = (it, i) => `<label class="cc-row ${it.busy ? 'busy' : ''}"><input type="checkbox" data-i="${i}" ${it.suggest ? 'checked' : ''} ${it.busy ? 'disabled' : ''}>
+    <span class="cc-t"><b>${esc(it.label)}</b><em>${esc(it.note)}</em><code>${esc(it.path)}</code></span><span class="cc-s">${gb(it.size)}</span></label>`;
+  el.innerHTML = `<div class="ask-box cc" role="dialog" aria-modal="true"><h3>清理 tela 缓存</h3>
+    <p>${c.tela_running ? 'tela 正在运行，它在用的缓存这时删不了（灰色的）。要全部能删，先点状态条里的释放按钮停掉 tela。' : '勾选要删的。缓存删了不影响模型和成片，只是下次用到时 tela 会重新生成。'}</p>
+    <div class="cc-list">${items.map(row).join('')}</div>
+    <div class="ask-foot"><button class="gbtn" data-k="x">取消</button><button class="gbtn ask-ok danger" data-k="ok"></button></div></div>`;
+  const pick = () => $$('input[data-i]:checked', el).map(x => items[+x.dataset.i]);
+  const sync = () => { const s = pick(), b = $('.ask-ok', el); b.disabled = !s.length; b.textContent = s.length ? `删除选中的 ${gb(s.reduce((a, i) => a + i.size, 0))}` : '先勾选要删的'; };
+  const done = () => { el.remove(); removeEventListener('keydown', key, true); };
+  const key = e => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); done(); } };
+  el.addEventListener('change', sync);
+  el.onclick = async e => {
+    const b = e.target.closest('[data-k]');
+    if (e.target === el || (b && b.dataset.k === 'x')) return done();
+    if (!b || b.dataset.k !== 'ok' || b.disabled) return;
+    const sel = pick(); b.disabled = true; b.textContent = '正在删…';
+    const r = await api('/api/cache/clean', { paths: sel.map(i => i.path) }).catch(() => null);
+    done();
+    if (!r) return toast('清理失败', 'err');
+    toast(`腾出了 ${gb(r.freed || 0)}` + (r.failed && r.failed.length ? `；没删掉：${r.failed.join('；')}` : ''), r.failed && r.failed.length ? 'err' : 'ok', 6000);
+    cacheSum();
+  };
+  addEventListener('keydown', key, true);
+  document.body.appendChild(el); sync();
 }
 
 // ================================================================== 标签与整体
@@ -2151,7 +2436,7 @@ function renderTabs() {
 function moveInd() { const a = $('.tab.active'), ind = $('#tabInd'); if (a && ind) { ind.style.left = a.offsetLeft + 'px'; ind.style.width = a.offsetWidth + 'px'; } }
 // 每页顶部的横幅：封面图、标题、说明、要点
 const HERO = {
-  ref: { cover: 'mine-motion', tag: 'Ref2VA', p: '把参考视频里的人换成人物图里的人，或者让人物图里的人做视频里的动作。动作、镜头和声音跟着原视频走。', meta: [['video', '参考视频定动作'], ['image', '人物图定长相'], ['scissors', '截取 15 秒内'], ['music', '保留原片声音']] },
+  ref: { cover: 'mine-motion', tag: 'Ref2VA', p: '把参考视频里的人换成人物图里的人，或者让人物图里的人做视频里的动作。动作、镜头和声音跟着原视频走。', meta: [['video', '参考视频定动作'], ['image', '人物图定长相'], ['scissors', '截取最长 60 秒'], ['music', '保留原片声音']] },
   fl: { cover: 'tool-video-extend', tag: 'FL2VA', p: '给出第一帧和最后一帧，中间怎么动交给模型。首尾帧都可以只给一张。', meta: [['frame', '首帧 / 尾帧'], ['zap', 'Turbo 8 步'], ['music', '自动配声音']] },
   t2v: { cover: 'tool-video-generation', tag: 'T2VA', p: '只写文字，生成带声音的视频。可以写台词，让人物开口说话。', meta: [['doc', '纯文字'], ['mic', '台词对口型'], ['music', '自动配声音']] },
   img: { cover: 'tool-image-generation', tag: 'H3 Image', p: '文字生图，也可以放参考图来改图。分辨率最高 16MP，一次可以出多张。', meta: [['image', '参考图可选'], ['max', '最高 16MP'], ['layers', '一次多张']] },
@@ -2509,6 +2794,7 @@ async function runShotMd() {
       jobs.push(job);
     });
   } catch (e) { return toast(e.message, 'err', 5000); }
+  if (!(await askWinSplit(jobs, j => `分镜 ${j.chain.n} `))) return;
   armSound();
   if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
   let ok = 0; for (const j of jobs) if (await enqueue(j)) ok++;

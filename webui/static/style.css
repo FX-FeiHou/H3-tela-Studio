@@ -1313,3 +1313,65 @@ html.theme-dark select.inp option { background:#1c1929; color:#f1edfa; }
 .mini-sel { flex:none; }
 .mini-inp { flex:1; width:60px; }
 .mini-sel option { background:var(--opt-bg, #1c1929); color:var(--opt-fg, #f1edfa); }
+
+/* 清理 tela 缓存 */
+.ask-box.cc { width:min(620px, 100%); }
+.cc-list { display:flex; flex-direction:column; gap:6px; max-height:min(52vh, 460px); overflow:auto; margin:4px -4px 14px; padding:0 4px; }
+.cc-row { display:grid; grid-template-columns:auto 1fr auto; gap:11px; align-items:start; padding:11px 12px; border-radius:14px; background:var(--soft); cursor:pointer; border:1px solid transparent; transition:border-color .15s, background .15s; }
+.cc-row:hover { border-color:#b9a6ff40; }
+.cc-row:has(input:checked) { border-color:#b9a6ff80; background:color-mix(in srgb, var(--soft) 80%, #8b6cff 20%); }
+.cc-row.busy { opacity:.5; cursor:not-allowed; }
+.cc-row input { margin-top:3px; accent-color:#8b6cff; }
+.cc-t { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.cc-t b { font-size:13px; }
+.cc-t em { font-style:normal; font-size:11.5px; color:var(--muted); line-height:1.5; }
+.cc-t code { font-size:10.5px; color:var(--muted); opacity:.75; overflow-wrap:anywhere; }
+.cc-s { font-weight:800; font-size:13px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+#s_csum .csn { font-style:normal; font-weight:800; color:var(--text); }
+
+/* 分窗口分段提醒 */
+.ask-box.mini.ws-box { width:min(560px, 100%); padding:24px 26px 18px; }
+.ws-box h3 { font-size:17px; }
+.ws { margin-top:12px; font-size:14px; line-height:1.7; color:var(--text-2, var(--muted)); }
+.ws p { margin:0 0 10px; }
+.ws b { color:var(--text); font-weight:700; }
+.ws b.warn { color:var(--warn, #f5b759); }
+.ws code { padding:1px 6px; border-radius:6px; background:var(--soft); color:var(--text); font-weight:700; }
+.ws-lead { font-size:14.5px; color:var(--text); }
+.ws-row { margin:0 0 12px; padding:10px 12px; border-radius:12px; background:var(--soft); border:1px solid var(--line); }
+.ws-h { margin-bottom:7px; font-size:13px; }
+.ws-n { margin-right:8px; }
+.ws-wins { display:grid; grid-template-columns:repeat(auto-fill, minmax(76px, 1fr)); gap:6px; }
+.ws-wins i { font-style:normal; display:flex; flex-direction:column; align-items:center; gap:1px; padding:5px 4px; border-radius:10px; background:rgba(150,120,255,.12); font-size:11.5px; font-weight:700; color:var(--text); }
+.ws-wins i > em { font-style:normal; font-weight:600; font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.ws-shot { padding:10px 12px; border-radius:12px; background:rgba(150,120,255,.14); border:1px solid rgba(170,140,255,.35); color:var(--text); }
+.ws-box .ask-foot { display:flex; align-items:center; }
+
+/* 可折叠的素材格（附加参考视频） */
+.slot.foldable > .slot-head { cursor:pointer; user-select:none; }
+.slot.foldable > .slot-head .fold-ic { display:inline-flex; color:var(--muted); transition:transform .2s; transform:rotate(90deg); }
+.slot.foldable.folded > .slot-head .fold-ic { transform:rotate(0deg); }
+.slot.foldable > .slot-head:hover .name { color:var(--accent); }
+.slot.folded > .slot-head { margin-bottom:0; }
+
+/* 分窗改写模板 */
+.ws-tpl { display:flex; align-items:center; gap:14px; margin:12px 0; padding:12px 14px; border-radius:12px;
+  background:linear-gradient(135deg, rgba(255,184,77,.16), rgba(255,122,89,.10)); border:1px solid rgba(255,184,77,.45); }
+.ws-tpl .t { flex:1; display:flex; flex-direction:column; gap:4px; }
+.ws-tpl .t b { display:inline-flex; align-items:center; gap:6px; color:#ffc76b; font-size:14.5px; }
+.ws-tpl .t span { font-size:12.5px; color:var(--muted); line-height:1.6; }
+.ws-cp { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+.ws-cp.big { padding:9px 16px; font-weight:800; background:linear-gradient(135deg,#ffb84d,#ff7a59); color:#2a1206; border:0; }
+.ws-h .ws-cp { padding:3px 10px; font-size:12px; }
+.wtpl { display:flex; align-items:center; gap:10px; margin:10px 0 6px; flex-wrap:wrap; }
+.wtpl .gbtn { display:inline-flex; align-items:center; gap:6px; border-color:rgba(255,184,77,.55); color:#ffc76b; }
+.wtpl span { font-size:12px; color:var(--muted); }
+/* 分窗口生成的分段进度 */
+.run-bar.seg { display:flex; gap:5px; height:auto; background:none; overflow:visible; }
+.run-bar.seg i { position:relative; flex:1; height:16px; border-radius:6px; background:var(--soft); overflow:hidden; }
+.run-bar.seg i u { position:absolute; left:0; top:0; bottom:0; background:var(--grad); transition:width .9s linear; }
+.run-bar.seg i b { position:relative; display:block; text-align:center; font-size:10.5px; line-height:16px; font-weight:700; color:rgba(255,255,255,.85); }
+.run-bar.seg i.cur { box-shadow:0 0 0 1.5px rgba(255,255,255,.55); }
+.run-bar.seg i.cur u { animation:winPulse 1.6s ease-in-out infinite; }
+@keyframes winPulse { 50% { filter:brightness(1.35); } }
+.run-win { margin-left:6px; font-size:11px; color:var(--muted); font-weight:600; }

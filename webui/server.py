@@ -56,10 +56,12 @@ DEFAULT_SETTINGS = {
     "preload_codecs": "auto",
     "extra_args": "",
     "notify": True,
-    "gpu_limit": "off",   # 新版 tela：GPU 占用上限（百分比），off = 不限
+    "gpu_limit": "off",
+    "gpu": "",            # 用哪块显卡（nvidia-smi 的编号）；留空 = 第一块   # 新版 tela：GPU 占用上限（百分比），off = 不限
     "text_quant": "auto", # 新版 tela：文本编码器用哪种精度的文件，auto = tela 自己挑
     "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
+    "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
 }
 
 
@@ -344,7 +346,8 @@ def tela_opts():
     te = str(SETTINGS.get("text_encoder") or "")
     new = tela_caps()["new"]          # 老引擎没有这两个参数，改了也不该重启它
     return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
-            str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto")
+            str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto",
+            str(gpu_index()))
 
 
 def _hardlink(src, dst):
@@ -728,6 +731,205 @@ def kill_stale_tela(port, keep=None, quiet=False):
     except Exception as e:
         log(f"检查旧 tela 进程时出错：{e}")
     return n
+
+
+# ---------------------------------------------------------------- tela 的缓存
+# tela 把文本编码器的转换结果、量化校准、提示词编码和“内存不够时转存到硬盘的临时分片（spill）”都放在 TELA_CACHE 下，
+# 默认是 C:\Users\<用户>\.cache\h3，可能有几十 GB。spill 分片按 run_<进程号>_… 分文件夹，tela 正常退出会删，
+# 但工作台换模型、停止 tela 时是直接结束进程的，分片就留下了：启动 tela 前、停掉 tela 后把已结束进程的分片清掉。
+
+def default_tela_cache():
+    """tela 自己的默认缓存位置（没在设置里改时）。"""
+    env = os.environ.get("TELA_CACHE", "").strip()
+    return Path(env) if env else Path.home() / ".cache" / "h3"
+
+
+def tela_cache_root():
+    """设置里指定的缓存位置；没指定返回 None（= 用 tela 默认的）。"""
+    d = str(SETTINGS.get("cache_dir") or "").strip().strip('"')
+    return Path(d) if d else None
+
+
+def cache_roots():
+    """tela 可能写过缓存的所有位置：默认位置、设置里指定的位置、工作台给自选文本编码器单独建的位置。"""
+    roots, seen = [], set()
+    cands = [default_tela_cache(), tela_cache_root()]
+    for base in (CACHE, tela_cache_root()):
+        if base and base.is_dir():
+            cands += sorted(p for p in base.glob("tela-te-*") if p.is_dir())
+    for r in cands:
+        if not r:
+            continue
+        k = os.path.normcase(os.path.abspath(str(r)))
+        if k not in seen:
+            seen.add(k)
+            roots.append(r)
+    return roots
+
+
+def pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)              # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.GetLastError() == 5                  # 没权限查 = 进程还在
+    try:
+        code = ctypes.c_ulong()
+        return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259   # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
+
+
+def dir_size(p):
+    total = 0
+    try:
+        for e in os.scandir(p):
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    total += dir_size(e.path)
+                else:
+                    total += e.stat(follow_symlinks=False).st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+
+
+def spill_dirs():
+    """所有 spill 根目录（每个缓存位置下的 spill，加上环境变量 TELA_SPILL_DIR 指的）。"""
+    out = [r / "spill" for r in cache_roots()]
+    env = os.environ.get("TELA_SPILL_DIR", "").strip()
+    if env:
+        out.append(Path(env))
+    return [d for d in out if d.is_dir()]
+
+
+def spill_runs():
+    """[(文件夹, 进程号, 进程还在不在)]"""
+    runs = []
+    for d in spill_dirs():
+        try:
+            for e in d.iterdir():
+                m = re.match(r"run_(\d+)_", e.name)
+                if m and e.is_dir():
+                    runs.append((e, int(m.group(1)), pid_alive(m.group(1))))
+        except OSError:
+            pass
+    return runs
+
+
+def gb_text(n):
+    return f"{n / 2**30:.1f} GB" if n >= 2**30 * 0.1 else f"{max(1, round(n / 2**20))} MB"
+
+
+def sweep_spill(quiet=True):
+    """删掉已结束的 tela 留下的 spill 分片，返回删掉的字节数。"""
+    freed = 0
+    for d, pid, alive in spill_runs():
+        if alive:
+            continue
+        n = dir_size(d)
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            freed += n
+    if freed or not quiet:
+        log(f"清掉了已结束的 tela 留下的临时分片（spill），腾出 {gb_text(freed)}" if freed else "检查过了：没有 tela 留下的临时分片")
+    return freed
+
+
+def _cache_kind(name):
+    n = name.lower()
+    if n.startswith("text"):
+        return "text", "文本编码器转换缓存", "tela 第一次加载文本编码器时转换出来的，下次启动直接读，加载更快。删了下次启动会重新转换一遍（多等几分钟，文件还会再生成）"
+    if n in ("nvfp4", "w4a4", "w4a8", "w8a8") or n.startswith(("dit", "calib")):
+        return "calib", "主模型量化校准缓存", "用 4 位精度跑主模型时自动校准的结果。删了下次会重新校准"
+    if n.startswith("tela-te-"):
+        return "te", "自选文本编码器的缓存", "设置里换过文本编码器时单独存的缓存。现在不用那个编码器了就可以删"
+    if "prompt" in n or "blob" in n:
+        return "prompt", "提示词编码缓存", "同样的提示词再生成时直接用，省掉编码时间。删了只是下次重新编码"
+    return "other", f"其他缓存（{name}）", "tela 自己的缓存，删了需要时会重新生成"
+
+
+def cache_report():
+    items = []
+    busy = TELA.alive()
+    for root in cache_roots():
+        if not root.is_dir():
+            continue
+        is_te = root.name.startswith("tela-te-")
+        if is_te:
+            k, label, note = _cache_kind(root.name)
+            items.append({"path": str(root), "kind": k, "label": label, "note": note, "size": dir_size(root), "root": str(root.parent),
+                          "busy": busy, "suggest": False})
+            continue
+        try:
+            kids = sorted(root.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for p in kids:
+            if p.name == "spill" or p.name.startswith("tela-te-"):
+                continue
+            k, label, note = _cache_kind(p.name)
+            items.append({"path": str(p), "kind": k, "label": label, "note": note, "size": dir_size(p) if p.is_dir() else p.stat().st_size,
+                          "root": str(root), "busy": busy, "suggest": False})
+    for d, pid, alive in spill_runs():
+        items.append({"path": str(d), "kind": "spill", "root": str(d.parent.parent), "size": dir_size(d),
+                      "label": "正在用的临时分片" if alive else "tela 留下的临时分片（spill）",
+                      "note": "tela 正在运行，内存不够时转存到硬盘的权重，退出时会删" if alive else
+                              "内存不够时转存到硬盘的权重。那次的 tela 已经结束，没删干净，可以放心删",
+                      "busy": alive, "suggest": not alive})
+    root = tela_cache_root() or default_tela_cache()
+    try:
+        probe_dir = root if root.exists() else Path(root.anchor)
+        free = shutil.disk_usage(str(probe_dir)).free
+    except Exception:
+        free = None
+    return {"ok": True, "items": items, "total": sum(i["size"] for i in items), "root": str(root),
+            "default": str(default_tela_cache()), "custom": bool(tela_cache_root()), "free": free, "tela_running": busy}
+
+
+def clean_cache(paths):
+    """只删 cache_report 里列出来的东西；tela 在运行时不删它正在用的。"""
+    allowed = {os.path.normcase(i["path"]): i for i in cache_report()["items"]}
+    freed, failed = 0, []
+    for p in paths or []:
+        it = allowed.get(os.path.normcase(str(p)))
+        if not it:
+            failed.append(f"{p}：不在缓存列表里，没删")
+            continue
+        if it["busy"]:
+            failed.append(f"{it['label']}：tela 正在用，先点状态条里的释放按钮停掉 tela 再删")
+            continue
+        q = Path(it["path"])
+        if q.is_dir():
+            shutil.rmtree(q, ignore_errors=True)
+        else:
+            try:
+                q.unlink()
+            except OSError:
+                pass
+        if q.exists():
+            failed.append(f"{it['label']}：有文件删不掉（可能正被别的程序占用）")
+            freed += max(0, it["size"] - dir_size(q))
+        else:
+            freed += it["size"]
+    log(f"清理缓存：腾出 {gb_text(freed)}" + (f"；{len(failed)} 项没删掉" if failed else ""))
+    return freed, failed
 
 
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -1149,14 +1351,26 @@ def trim_memory():
                 k32.CloseHandle(ctypes.c_void_p(h))
 
 
+GPUS = []     # 所有显卡：[{index, name, mem_total}]
+
+
+def gpu_index():
+    """设置里选的显卡编号（nvidia-smi 的顺序）；没选或那块卡不在了就用第一块。"""
+    g = str(SETTINGS.get("gpu") or "")
+    return int(g) if g.isdigit() and (not GPUS or any(x["index"] == int(g) for x in GPUS)) else 0
+
+
 def gpu_sampler():
     while True:
         try:
-            r = run(["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            r = run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                      "--format=csv,noheader,nounits"], timeout=10)
-            name, util, used, total, temp = [x.strip() for x in r.stdout.decode().splitlines()[0].split(",")]
-            GPU.update(name=name.replace("NVIDIA GeForce ", ""), util=int(util),
-                       mem_used=int(used), mem_total=int(total), temp=int(temp) if temp.isdigit() else None)
+            rows = [[x.strip() for x in ln.split(",")] for ln in r.stdout.decode().splitlines() if ln.strip()]
+            GPUS[:] = [{"index": int(x[0]), "name": x[1].replace("NVIDIA GeForce ", ""), "mem_total": int(x[4])} for x in rows]
+            want = gpu_index()
+            idx, name, util, used, total, temp = next((x for x in rows if int(x[0]) == want), rows[0])
+            GPU.update(index=int(idx), name=name.replace("NVIDIA GeForce ", ""), util=int(util),
+                       mem_used=int(used), mem_total=int(total), temp=int(temp) if temp.isdigit() else None, count=len(rows))
         except Exception:
             pass
         time.sleep(2)
@@ -1232,11 +1446,24 @@ class TelaServe:
             if self.opts[2] in ("int8", "int4"):
                 cmd += ["--quant", f"vae-video-dec={self.opts[2]}"]
             env = dict(os.environ, NO_COLOR="1")
+            # 选了显卡：按 nvidia-smi 的编号顺序（PCI 总线顺序）只把这一块给 tela 看见，tela 里它就是第 0 块
+            if len(GPUS) > 1 or gpu_index():
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_index())
+                log(f"tela 用第 {gpu_index()} 块显卡" + next((f"（{g['name']}）" for g in GPUS if g["index"] == gpu_index()), ""))
+            croot = tela_cache_root()
             if te_tag:
                 # 换了文本编码器：tela 的缓存另放一处，免得用到默认编码器算过的结果
-                tc = CACHE / f"tela-te-{te_tag}"
+                tc = (croot or CACHE) / f"tela-te-{te_tag}"
                 tc.mkdir(parents=True, exist_ok=True)
                 env["TELA_CACHE"] = ascii_path(tc)
+            elif croot:
+                try:
+                    croot.mkdir(parents=True, exist_ok=True)
+                    env["TELA_CACHE"] = ascii_path(croot)
+                except OSError as e:
+                    log(f"设置里的 tela 缓存位置建不了（{e}），这次先用默认位置 {default_tela_cache()}")
+            sweep_spill()
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -1308,6 +1535,9 @@ class TelaServe:
                     except Exception:
                         pass
             self.state = "stopped"
+        if p:
+            # 直接结束的 tela 来不及删自己的临时分片（spill），稍等进程完全退出后替它删
+            threading.Timer(2, lambda: sweep_spill()).start()
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -1368,6 +1598,21 @@ def stage_from_log(lines, prev):
         elif "text_encoder" in low or low.startswith("cache prompt") or "codecs evicted" in low:
             stage = "编码" if stage in ("准备", "编码") else stage
     return stage
+
+
+def win_from_log(lines):
+    """分窗口生成时 tela 打的日志：context_window ... windows=3 / window_step ... window=2/3 step=1/6。
+    返回 [正在跑的窗口, 窗口数, 这个窗口跑完的步数, 总步数]；没分窗口返回 None。"""
+    w = None
+    for line in lines:
+        m = re.search(r"window_step\b.*?\bwindow=(\d+)/(\d+)\s+step=(\d+)/(\d+)", line)
+        if m:
+            w = [int(x) for x in m.groups()]
+            continue
+        m = re.search(r"context_window\b.*?\bwindows=(\d+)", line)
+        if m and not w:
+            w = [0, int(m.group(1)), 0, 0]
+    return w
 
 
 def trim_video(src, start, end, jid, need=None):
@@ -2134,11 +2379,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
                                    "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
         if path == "/api/refmods":
             return self.send_json({"ok": True, "refmods": list_refmods(), "dir": str(refmod_dir())})
+        if path == "/api/cache":
+            return self.send_json(cache_report())
         if path == "/api/busy":
             return self.send_json({"ok": True, "busy": bool(CURRENT["job"] or QUEUE)})
         if path == "/api/update":
@@ -2181,8 +2428,15 @@ class Handler(BaseHTTPRequestHandler):
             if cur.get("render_started"):
                 new = TELA.log_seq - cur.get("log_start", TELA.log_seq)
                 if new > 0:
-                    cur["stage"] = stage_from_log(lines[-min(new, len(lines)):], cur.get("stage", "编码"))
+                    seen = lines[-min(new, len(lines)):]
+                    cur["stage"] = stage_from_log(seen, cur.get("stage", "编码"))
+                    w = win_from_log(seen)
+                    if w:
+                        cur["win"] = w
+                        if w[0] and cur["stage"] in ("编码", "准备"):
+                            cur["stage"] = "采样"
                 brief["stage"] = cur["stage"]
+                brief["win"] = cur.get("win")
             brief["last_log"] = lines[-1] if lines else ""
         with QUEUE_LOCK:
             queued = [job_brief(j) for j in QUEUE]
@@ -2594,8 +2848,32 @@ class Handler(BaseHTTPRequestHandler):
         threading.Timer(0.6, bye).start()
         return self.send_json(UPDATER.snapshot())
 
+    def post_api_cache_clean(self):
+        body = self.read_json()
+        freed, failed = clean_cache(body.get("paths") or [])
+        return self.send_json({"ok": not failed, "freed": freed, "failed": failed, **{k: v for k, v in cache_report().items() if k != "ok"}})
+
     def post_api_settings(self):
         body = self.read_json()
+        if "cache_dir" in body:
+            d = str(body.get("cache_dir") or "").strip().strip('"')
+            if d:
+                p = Path(d)
+                if not p.is_absolute():
+                    return self.send_json({"ok": False, "error": "缓存位置要填完整路径，比如 D:\\tela-cache"})
+                try:
+                    p.mkdir(parents=True, exist_ok=True)
+                    t = p / ".h3tela-write-test"
+                    t.write_bytes(b"ok")
+                    t.unlink()
+                except OSError as e:
+                    return self.send_json({"ok": False, "error": f"这个文件夹建不了或者写不进去：{e}"})
+            SETTINGS["cache_dir"] = d
+        if "gpu" in body:
+            g = str(body.get("gpu") or "")
+            if g and not g.isdigit():
+                return self.send_json({"ok": False, "error": "显卡编号不对"})
+            SETTINGS["gpu"] = g
         for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant"):
             if k in body:
                 SETTINGS[k] = body[k]
@@ -2624,6 +2902,7 @@ def main():
     threading.Timer(4, lambda: UPDATER.check(quiet=True)).start()
     # 新后台一启动就查一遍旧后台有没有留下 tela，有就清掉，免得占着显存
     threading.Thread(target=kill_stale_tela, args=(SETTINGS["tela_port"],), daemon=True).start()
+    threading.Timer(3, sweep_spill).start()                # 上次留下的 spill 分片（等旧 tela 被结束后再删）
     if "--no-browser" not in sys.argv:
         import webbrowser
         threading.Timer(0.8, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
