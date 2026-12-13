@@ -45,6 +45,10 @@ README = """小肥猴 H3-tela Studio
 Windows 10/11 64 位，NVIDIA 显卡。窗口用的是系统自带的 WebView2（Win11 自带；Win10 一般随 Edge 装好）。
 没有 WebView2 时会自动改用浏览器打开。
 
+AI 控制（MCP）
+支持 MCP 的 AI（Claude、Cursor、Codex 等）可以直接控制这个软件。设置 → AI 控制（MCP）→ 复制配置，
+粘贴进 AI 客户端的 MCP 设置就行。用的时候软件窗口要开着。
+
 文件夹说明
   models\\    模型（自己放）
   webui\\     程序和你的数据：inputs 素材、outputs 成片、data 设置和历史

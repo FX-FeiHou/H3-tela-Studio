@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,7 @@ DEFAULT_SETTINGS = {
     "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
+    "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
 }
 
 
@@ -307,7 +309,7 @@ def gpu_cc():
 
         def ask():
             try:
-                r = run([tela_exe(), "doctor", "--json"], timeout=60)
+                r = run([ascii_path(tela_exe()), "doctor", "--json"], timeout=60)
                 _GPU_CC["cc"] = int(json.loads(r.stdout.decode("utf-8", "replace"))["gpu"]["cc"])
             except Exception:
                 pass
@@ -347,7 +349,7 @@ def tela_opts():
     new = tela_caps()["new"]          # 老引擎没有这两个参数，改了也不该重启它
     return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
             str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto",
-            str(gpu_index()))
+            str(gpu_index()), str(SETTINGS.get("spark_reuse") or "auto"))
 
 
 def _hardlink(src, dst):
@@ -413,6 +415,36 @@ def models_note():
         return "；".join(support_models(False)[1])
     except Exception:
         return ""
+
+
+def codepage_diag(launch=None):
+    """tela 报 1113（编码错误）时附上的诊断：系统版本、系统编码、用的哪个 tela、启动参数里哪些带非英文字符。"""
+    out = []
+    try:
+        import ctypes
+        acp = ctypes.windll.kernel32.GetACP()
+        b = sys.getwindowsversion().build
+        out.append(f"Windows 版本号 {b}，系统编码 {acp}")
+        if b < 18362:
+            out.append("这个 Windows 版本太老（低于 Win10 1903），tela 自带的 UTF-8 设置在这里不起作用，"
+                       "也没有「Beta 版：使用 Unicode UTF-8」选项可用，请升级到 Win10 1903 以上或 Win11")
+        elif acp != 65001:
+            out.append("可以勾选「Beta 版：使用 Unicode UTF-8」（Win+R → intl.cpl → 管理 → 更改系统区域设置）后重启")
+    except Exception:
+        pass
+    exe = tela_exe()
+    try:
+        own = Path(exe).resolve() == Path(OWN_TELA).resolve()
+    except Exception:
+        own = False
+    if SETTINGS.get("tela_exe") and not own:
+        out.append(f"设置里指定了自己的 tela：{exe}，它可能是旧版，清空「tela 路径」改用自带的试试")
+    if launch:
+        cmd, env = launch
+        bad = [c for c in cmd if not _is_ascii(c)] + [f"{k}={v}" for k, v in env.items() if v and not _is_ascii(v)]
+        if bad:
+            out.append("启动参数里还有非英文字符：" + "；".join(bad[:4]))
+    return "。".join(out) + "。" if out else ""
 
 
 def tela_fail_hint(tail):
@@ -557,7 +589,7 @@ def ascii_path(path):
 
 
 # 素材路径后面可以跟的小尾巴：大小（:0.5mp、:512x512）、只用于哪几个窗口（:w0、:w0-2）、遮罩的处理（:invert、:grow=8、:feather=12）
-REF_SUFFIX = re.compile(r"(?::(?:[\dx.]+(?:mp)?|w[\d,\-]+|invert|inv|grow=\d+|feather=\d+))+$", re.I)
+REF_SUFFIX = re.compile(r"(?::(?:[\dx.]+(?:mp)?|w[\d,\-]+|invert|inv|grow=\d+|feather=\d+|match|max|prompt))+$", re.I)
 
 
 def ref_base(p):
@@ -595,7 +627,7 @@ def tela_caps():
         st = exe.stat()
         key = (str(exe), st.st_mtime, st.st_size)
     except OSError:
-        return {"legacy_flag": False, "multi_audio": False, "new": False}
+        return {"legacy_flag": False, "multi_audio": False, "new": False, "cu13": False}
     if key not in _TELA_CAPS:
         blob = b""
         for n in (exe.name, "tela.dll", "h3.dll"):
@@ -605,8 +637,37 @@ def tela_caps():
                 pass
         _TELA_CAPS.clear()
         _TELA_CAPS[key] = {"legacy_flag": b"allow-legacy-render" in blob, "multi_audio": b"multiple voice refs" in blob,
-                           "new": b"allow-legacy-render" in blob}   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+                           "new": b"allow-legacy-render" in blob,   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
+                           # 0.5.19 / 0.5.20 加的：latent 放大二采、像素超分、ControlNet、dial、参考图 match/max/prompt、res_2s、音频分段锁定
+                           "lup": b"latent-upscaler" in blob, "ups": b"--upscaler" in blob, "cn": b"--controlnet" in blob,
+                           "dial": b"--dial" in blob, "refsz": b":match|:max" in blob, "res2s": b"res_2s" in blob,
+                           "audio_win": b"<start>-<end>" in blob, "reblock": b"spark-reblock-reuse" in blob,
+                           "cu13": (exe.parent / "cudart64_13.dll").exists()}
     return _TELA_CAPS[key]
+
+
+_ENGINE = {}
+
+
+def engine_info():
+    """tela 内核版本、CUDA 版本、显卡驱动，给设置页显示。"""
+    exe = Path(tela_exe())
+    try:
+        key = (str(exe), exe.stat().st_mtime)
+    except OSError:
+        return {"version": "", "cuda": "", "driver": GPU.get("driver") or "", "need_driver": None}
+    if _ENGINE.get("key") != key:
+        ver = ""
+        try:
+            r = run([str(exe), "--version"], timeout=20)
+            m = re.search(r"tela\s+([\d.]+)", r.stdout.decode(errors="replace") + r.stderr.decode(errors="replace"))
+            ver = m.group(1) if m else ""
+        except Exception:
+            pass
+        _ENGINE.update(key=key, version=ver)
+    cu13 = tela_caps().get("cu13")
+    return {"version": _ENGINE.get("version", ""), "cuda": "13" if cu13 else "12", "driver": GPU.get("driver") or "",
+            "need_driver": CU13_DRIVER if cu13 else 570}
 
 
 def app_version():
@@ -1061,6 +1122,67 @@ def register_input(p: Path, name, kind, origin="upload"):
     return item
 
 
+def file_sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def find_same_input(data, kind):
+    """上传去重：inputs 里已经有一模一样的文件就返回它的记录（先比大小，再比 sha256；算过的 sha 记在记录里）。"""
+    size, sha = len(data), None
+    with IDX_LOCK:
+        items = list(INDEX.items())
+    for name, it in items:
+        p = INPUTS / name
+        if it.get("kind") != kind or not p.is_file():
+            continue
+        try:
+            if p.stat().st_size != size:
+                continue
+            if sha is None:
+                sha = hashlib.sha256(data).hexdigest()
+            if not it.get("sha"):
+                it["sha"] = file_sha256(p)
+            if it["sha"] == sha:
+                return it
+        except OSError:
+            continue
+    return None
+
+
+def detect_cuts(path, duration, threshold=0.3):
+    """用 ffmpeg 的 scene 滤镜找硬切点（秒）。先缩小到 320 宽再算，快很多；
+    两个切点挨得太近（0.4 秒内，多半是闪光、爆闪）只留第一个；开头结尾 0.2 秒内的不算。结果按文件大小和修改时间缓存。"""
+    p = Path(path)
+    st = p.stat()
+    cache = CACHE / f"{p.stem}_cuts.json"
+    key = f"{st.st_size}:{int(st.st_mtime)}:{threshold}"
+    try:
+        c = json.loads(cache.read_text(encoding="utf-8"))
+        if c.get("key") == key:
+            return c["cuts"]
+    except Exception:
+        pass
+    r = run(["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-i", str(p), "-an", "-sn",
+             "-vf", f"scale=320:-2,select='gt(scene,{threshold})',showinfo", "-f", "null", "-"], timeout=900)
+    times = sorted(float(m) for m in re.findall(r"pts_time:([0-9.]+)", r.stderr.decode("utf-8", "replace")))
+    cuts = []
+    for t in times:
+        if t < 0.2 or (duration and t > duration - 0.2):
+            continue
+        if cuts and t - cuts[-1] < 0.4:
+            continue
+        cuts.append(round(t, 3))
+    try:
+        cache.write_text(json.dumps({"key": key, "cuts": cuts}), encoding="utf-8")
+    except OSError:
+        pass
+    return cuts
+
+
 def backfill_index():
     for p in sorted(INPUTS.iterdir()):
         if p.is_file() and p.name not in INDEX and kind_of(p.name) != "other":
@@ -1129,7 +1251,7 @@ def build_refmod(name, refs, size="1.0mp", concept="", description=""):
     if not re.fullmatch(r"[\d.]+mp", size or ""):
         size = "1.0mp"
     refmod_dir().mkdir(parents=True, exist_ok=True)
-    cmd = [tela_exe(), "refmod"]
+    cmd = [ascii_path(tela_exe()), "refmod"]
     for r in refs:
         cmd += ["--ref", f"{ascii_path(r)}:{size}"]
     # 写到完整路径，模型目录也换成英文路径：目录里有中文时 tela 读不了
@@ -1202,6 +1324,139 @@ def make_fix_job(src):
             "expand": False, "profile": src.get("profile") or {}, "form": src.get("form"), "created_at": time.time(),
             "inpaint": {"mode": "face", "canvas": out if still else "", "grow": 8, "feather": 12, "denoise": 0.65, "facefix": True},
             "fix_of": src.get("id"), "thumb": src.get("poster")}
+
+
+UPS_NAMES = {"relayvsr": "RelayVSR ×2", "relayvsr-x4": "RelayVSR ×4", "seedvr2": "SeedVR2 3B", "seedvr2-7b": "SeedVR2 7B",
+             "seedvr2-7b-sharp": "SeedVR2 7B sharp"}
+UPS_DIRS = ("diffusion_models", "upscale_models")
+
+
+def _ups_kind(n):
+    """文件名 → 它是哪种超分模型的主模型 / VAE（都小写比较）。认不出返回 (None, None)。"""
+    n = n.lower()
+    if "relayvsr" in n:
+        role = "vae" if ("vae" in n or "flash" in n) else "dit"
+        return ("relayvsr-x4" if "x4" in n else "relayvsr"), role
+    if "seedvr2" in n or n.startswith("ema_vae"):
+        if "vae" in n:
+            return "seedvr2-vae", "vae"
+        if "7b" in n:
+            return ("seedvr2-7b-sharp" if "sharp" in n else "seedvr2-7b"), "dit"
+        return "seedvr2", "dit"
+    return None, None
+
+
+_COND_OK = {}
+
+
+def _seedvr2_ok(f):
+    """tela 只认带 positive_conditioning 的 SeedVR2（Comfy-Org 版）；numz 插件版没有这个张量，tela 报 unrecognized。只读文件头。"""
+    try:
+        st = f.stat()
+        key = (str(f), st.st_size, st.st_mtime)
+        if key not in _COND_OK:
+            with open(f, "rb") as h:
+                n = struct.unpack("<Q", h.read(8))[0]
+                _COND_OK[key] = n < 100_000_000 and b'"positive_conditioning"' in h.read(n)
+        return _COND_OK[key]
+    except OSError:
+        return False
+
+
+def ups_files(m=None):
+    """在 models 里找各个超分模型的主模型和 VAE，子目录也找。
+    返回 {名字: {"dit": Path|None, "dit_top": 主模型是否在第一层, "vae": Path|None, "vae_top": ...}}。
+    同一种有好几个文件时：先 fp16、再 fp32、再 fp8、再其它；第一层的优先。7B sharp 单独算一种。"""
+    m = m or models_dir()
+    dits, vaes = {}, {}
+    for d in UPS_DIRS:
+        base = m / d
+        if base.is_dir():
+            for f in base.rglob("*.safetensors"):
+                k, role = _ups_kind(f.name)
+                if role == "dit" and (not k.startswith("seedvr2") or _seedvr2_ok(f)):
+                    dits.setdefault(k, []).append((f, f.parent == base))
+    if (m / "vae").is_dir():
+        for f in (m / "vae").rglob("*.safetensors"):
+            k, role = _ups_kind(f.name)
+            if role == "vae":
+                vaes.setdefault(k, []).append((f, f.parent == m / "vae"))
+    def best(lst):
+        if not lst:
+            return None, False
+        rank = lambda x: (not x[1], 0 if "fp16" in x[0].name.lower() else 1 if "fp32" in x[0].name.lower() else 2 if "fp8" in x[0].name.lower() else 3, x[0].name.lower())
+        f, top = sorted(lst, key=rank)[0]
+        return f, top
+    out = {}
+    for name, vk in (("relayvsr", "relayvsr"), ("relayvsr-x4", "relayvsr-x4"), ("seedvr2", "seedvr2-vae"), ("seedvr2-7b", "seedvr2-vae"),
+                     ("seedvr2-7b-sharp", "seedvr2-vae")):
+        dit, dtop = best(dits.get(name))
+        vae, vtop = best(vaes.get(vk))
+        out[name] = {"dit": dit, "dit_top": dtop, "vae": vae, "vae_top": vtop}
+    return out
+
+
+def ups_spec(name):
+    """超分选项交给 tela 的写法：一律传 Studio 找到的主模型和 VAE 的完整路径（RelayVSR 再写明 ×2/×4）。
+    不传名字让 tela 自己找：它不进子目录，也不一定认 Comfy-Org 的文件名，7B 和 7B sharp 都在时还可能拿错。"""
+    key = "relayvsr" if name == "relayvsr-x2" else name
+    f = ups_files().get(key)
+    if not f or not f["dit"]:
+        raise RuntimeError(f"模型目录里没找到 {UPS_NAMES.get(key, name)} 的模型")
+    if not f["vae"]:
+        raise RuntimeError(f"模型目录的 vae 里没找到 {UPS_NAMES.get(key, name)} 要的 VAE")
+    if key.startswith("relayvsr"):            # ×2、×4 是两套权重，写明倍数（和名字 relayvsr-x2/-x4 一样）
+        return f"{f['dit']}:x{4 if key == 'relayvsr-x4' else 2}:vae={f['vae']}"
+    return f"{f['dit']}:vae={f['vae']}"        # SeedVR2 倍数不写，用 tela 的默认
+
+
+UPS_KEYS = ("relayvsr", "relayvsr-x2", "relayvsr-x4", "seedvr2", "seedvr2-7b", "seedvr2-7b-sharp")
+UPS_COLOR_FIX = ("lab", "wavelet", "adain", "off")
+
+
+def ups_option(p):
+    """界面给的超分设置 → 交给 tela 的 upscaler=… 选项。p: name，以及可选的
+    detail（RelayVSR 细节强度 0–1）、interval（RelayVSR 关键帧间隔，tela 默认 15）、
+    cfix（SeedVR2 颜色校正，tela 默认 lab）、tile（SeedVR2 VAE 分块边长，0 = 自动）。空的不写，用 tela 默认。"""
+    name = str(p.get("name") or "relayvsr")
+    spec = ups_spec(name) if name in UPS_KEYS else extra_path(name)
+    def given(k):
+        v = p.get(k)
+        return v not in (None, "") and str(v).strip() not in ("", "None")
+    if name.startswith("relayvsr"):
+        if given("detail"):
+            spec += f":detail={max(0.0, min(1.0, float(p['detail']))):g}"
+        if given("interval"):
+            spec += f":interval={max(1, min(120, int(float(p['interval']))))}"
+    elif name.startswith("seedvr2"):
+        if str(p.get("cfix") or "") in UPS_COLOR_FIX and p.get("cfix") != "lab":
+            spec += f":color-fix={p['cfix']}"
+        if given("tile") and int(float(p["tile"])) > 0:
+            spec += f":tile={max(256, min(2048, int(float(p['tile']))))}"
+    return "upscaler=" + spec
+
+
+def ups_label(opt):
+    """日志里显示用：upscaler=… → “SeedVR2 7B（seedvr2_7b_fp16.safetensors · color-fix=wavelet）”。"""
+    spec = opt.split("=", 1)[1]
+    head = re.split(r":(?:x\d|vae=|detail=|interval=|color-fix=|tile=)", spec)[0]
+    mods = [m for m in re.findall(r":((?:detail|interval|color-fix|tile)=[^:]+)", spec)]
+    return Path(head).name + (" · " + " ".join(mods) if mods else "")
+
+
+def make_ups_job(src, name, params=None):
+    """给一条成片单独超分（RelayVSR / SeedVR2）：成片当输入，不再生成，声音照搬。params 见 ups_option。"""
+    if not tela_caps().get("ups"):
+        raise RuntimeError("现在这份 tela 还不能超分，要 0.5.19 以上的内核")
+    if name not in UPS_NAMES and name != "relayvsr-x2":
+        raise RuntimeError("不认识的超分模型")
+    out = str(src.get("out") or "")
+    if src.get("status") != "done" or not out or not Path(out).is_file():
+        raise RuntimeError("这条成片不在了")
+    req = {"refs": [out], "options": [ups_option({**(params or {}), "name": name})], "seed": -1}
+    return {"id": uuid.uuid4().hex, "tab": src.get("tab") or "ref", "status": "queued", "request": req, "trim": None, "cut": None,
+            "expand": False, "profile": src.get("profile") or {}, "form": src.get("form"), "created_at": time.time(),
+            "ups_of": src.get("id"), "thumb": src.get("poster")}
 
 
 def apply_inpaint(job, req, inp, canvas, trim):
@@ -1286,17 +1541,68 @@ def scan_models():
         for p in sorted(lr.rglob("*.safetensors"), key=lambda x: x.name.lower()):
             rel = p.relative_to(lr).as_posix()
             low = rel.lower()
-            if low.startswith("_h3tela_ascii/"):     # 给中文名 LoRA 建的英文名链接，不重复列出来
+            if low.startswith("_h3tela_ascii/") or low.startswith("dials/"):     # 给中文名 LoRA 建的英文名链接、dial 文件，不当 LoRA 列出来
                 continue
             item = {"file": rel, "name": p.stem, "mb": round(p.stat().st_size / 2**20)}
             (loras if low.startswith("h3/") or any(k in low for k in ("minimax_h3", "pika_h3", "pi_h3")) else more).append(item)
     more.sort(key=lambda x: (x["file"].rsplit("/", 1)[0].lower() if "/" in x["file"] else "", x["name"].lower()))
-    return {"checkpoints": ckpts, "loras": loras, "loras_more": more}
+    return {"checkpoints": ckpts, "loras": loras, "loras_more": more, **scan_extras(m)}
+
+
+EXTRA_DIRS = {"latent_upscalers": ("latent_upscale_models",), "controlnets": ("model_patches",), "dials": ("dials", "loras/dials")}
+
+
+def scan_extras(m=None):
+    """0.5.20 的新模型：latent 放大模型、ControlNet、dial，以及像素超分（RelayVSR / SeedVR2）有没有对应的文件。"""
+    m = m or models_dir()
+    out = {}
+    for key, dirs in EXTRA_DIRS.items():
+        items = []
+        for d in dirs:
+            base = m / d
+            if not base.is_dir():
+                continue
+            for p in sorted(base.rglob("*.safetensors"), key=lambda x: (not x.name.lower().startswith("minimax"), x.name.lower())):   # 官方的排前面，当默认
+                low = p.name.lower()
+                if key == "latent_upscalers" and not ("h3" in low or "minimax" in low):
+                    continue                     # LTX 之类别家的放大模型 tela 用不了
+                if key == "controlnets" and not ("h3" in low or "minimax" in low):
+                    continue
+                items.append({"file": f"{d}/{p.relative_to(base).as_posix()}", "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
+        out[key] = items
+    uf = ups_files(m)       # 主模型和 VAE 都要有；放子目录也算
+    out["upscalers"] = {("relayvsr-x2" if k == "relayvsr" else k): bool(v["dit"] and v["vae"]) for k, v in uf.items()}
+    return out
+
+
+def extra_path(rel):
+    """界面传来的 models 下相对路径（如 latent_upscale_models/xxx.safetensors）→ tela 能读的完整路径。"""
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    p = (models_dir() / rel).resolve()
+    if ".." in Path(rel).parts or not p.is_file():
+        raise RuntimeError(f"模型文件不在了：{rel}。检查设置里的模型目录")
+    return ascii_path(p)
 
 
 # ---------------------------------------------------------------- GPU 状态（后台采样）
 
 GPU = {"util": None, "mem_used": None, "mem_total": None, "name": ""}
+
+
+def driver_major():
+    """显卡驱动的主版本号（如 591.44 → 591）；查不到返回 None。"""
+    v = str(GPU.get("driver") or "")
+    if not v:
+        try:
+            r = run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], timeout=10)
+            v = r.stdout.decode(errors="replace").strip().splitlines()[0].strip()
+        except Exception:
+            return None
+    m = re.match(r"(\d+)", v)
+    return int(m.group(1)) if m else None
+
+
+CU13_DRIVER = 580   # 自带的 tela 是 CUDA 13.4 编译的（cu134），显卡驱动要 R580 以上
 SYS = {"cpu": None, "ram_used": None, "ram_total": None}        # CPU 占用 %、内存 MB
 
 
@@ -1363,14 +1669,14 @@ def gpu_index():
 def gpu_sampler():
     while True:
         try:
-            r = run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            r = run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,driver_version",
                      "--format=csv,noheader,nounits"], timeout=10)
             rows = [[x.strip() for x in ln.split(",")] for ln in r.stdout.decode().splitlines() if ln.strip()]
             GPUS[:] = [{"index": int(x[0]), "name": x[1].replace("NVIDIA GeForce ", ""), "mem_total": int(x[4])} for x in rows]
             want = gpu_index()
-            idx, name, util, used, total, temp = next((x for x in rows if int(x[0]) == want), rows[0])
+            idx, name, util, used, total, temp, drv = (next((x for x in rows if int(x[0]) == want), rows[0]) + [""])[:7]
             GPU.update(index=int(idx), name=name.replace("NVIDIA GeForce ", ""), util=int(util),
-                       mem_used=int(used), mem_total=int(total), temp=int(temp) if temp.isdigit() else None, count=len(rows))
+                       mem_used=int(used), mem_total=int(total), temp=int(temp) if temp.isdigit() else None, count=len(rows), driver=drv)
         except Exception:
             pass
         time.sleep(2)
@@ -1379,6 +1685,29 @@ def gpu_sampler():
 threading.Thread(target=gpu_sampler, daemon=True).start()
 if os.name == "nt":
     threading.Thread(target=sys_sampler, daemon=True).start()
+
+
+# ---------------------------------------------------------------- AI 控制通道（给 mcp_server.py 用）
+# 生成参数、素材、分镜 md 都在界面里拼，所以 AI 的「界面操作」交给打开着的界面去执行：
+# AI → POST /api/agent/ui → 排进队列 → 界面长轮询 GET /api/agent/next 取走 → 执行完 POST /api/agent/result → 返回给 AI
+AGENT = {"q": deque(), "res": {}, "seen": 0.0, "cv": threading.Condition()}
+
+
+def agent_ui(action, args, timeout=60):
+    if time.time() - AGENT["seen"] > 30:
+        return {"ok": False, "error": "软件界面没有打开：AI 的界面操作要靠打开着的窗口执行。先打开小肥猴 H3-tela Studio（或调用 launch_app）"}
+    cid = uuid.uuid4().hex
+    with AGENT["cv"]:
+        AGENT["q"].append({"id": cid, "action": action, "args": args or {}})
+        AGENT["cv"].notify_all()
+        end = time.time() + max(1, min(float(timeout or 60), 600))
+        while cid not in AGENT["res"]:
+            left = end - time.time()
+            if left <= 0:
+                AGENT["q"] = deque(x for x in AGENT["q"] if x["id"] != cid)
+                return {"ok": False, "error": f"界面 {int(timeout)} 秒内没有完成「{action}」"}
+            AGENT["cv"].wait(left)
+        return AGENT["res"].pop(cid)
 
 
 # ---------------------------------------------------------------- tela serve 进程
@@ -1435,8 +1764,14 @@ class TelaServe:
                 self.state, self.error = "error", str(e)
                 self._push(self.error)
                 return False
+            dm = driver_major()
+            if tela_caps().get("cu13") and dm is not None and dm < CU13_DRIVER:
+                self.state, self.error = "error", (f"显卡驱动版本太旧（{GPU.get('driver') or dm}）。自带的 tela 内核是 CUDA 13 版，"
+                                                   f"要 NVIDIA 驱动 {CU13_DRIVER} 或更新的版本。到 NVIDIA 官网或 GeForce Experience / NVIDIA App 更新显卡驱动后重开软件")
+                self._push(self.error)
+                return False
             self.opts = tela_opts()
-            cmd = [tela_exe(), "serve", "--models", ascii_path(mdir),
+            cmd = [ascii_path(tela_exe()), "serve", "--models", ascii_path(mdir),
                    "--checkpoint", ascii_path(checkpoint), "--lora", "none"]
             enc = self.opts[1]
             if enc == "auto" and picked_vae()[1] == "fp16":
@@ -1463,11 +1798,25 @@ class TelaServe:
                     env["TELA_CACHE"] = ascii_path(croot)
                 except OSError as e:
                     log(f"设置里的 tela 缓存位置建不了（{e}），这次先用默认位置 {default_tela_cache()}")
+            if "TELA_CACHE" not in env or not _is_ascii(env["TELA_CACHE"]):
+                dc = Path(env.get("TELA_CACHE") or default_tela_cache())
+                if not _is_ascii(str(dc)):              # 用户名是中文时默认缓存在 C:\Users\中文名\…：换成英文链接，还是同一个文件夹
+                    try:
+                        dc.mkdir(parents=True, exist_ok=True)
+                        env["TELA_CACHE"] = ascii_path(dc)
+                    except OSError:
+                        pass
+            for k in ("TEMP", "TMP"):                   # 临时文件夹同理
+                v = env.get(k) or ""
+                if v and not _is_ascii(v) and Path(v).is_dir():
+                    env[k] = ascii_path(v)
             sweep_spill()
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
             cmd += ["--spark", self.spark, "--preview", "off"]
+            if tela_caps().get("reblock") and SETTINGS.get("spark_reuse") in ("on", "off"):
+                cmd += ["--spark-reblock-reuse", SETTINGS["spark_reuse"]]
             if SETTINGS.get("vram_budget", "auto") != "auto":
                 cmd += ["--vram-budget", SETTINGS["vram_budget"]]
             if SETTINGS.get("preload_codecs", "auto") in ("on", "off"):
@@ -1485,10 +1834,11 @@ class TelaServe:
             extra = (SETTINGS.get("extra_args") or "").split()
             cmd += extra + ["--listen", f"127.0.0.1:{SETTINGS['tela_port']}"]
             self._push("$ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+            self.last_launch = (list(cmd), {k: env.get(k, "") for k in ("TELA_CACHE", "TEMP", "TMP")})
             kill_stale_tela(SETTINGS["tela_port"], quiet=True)
             try:
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                             stdin=subprocess.DEVNULL, cwd=str(TELA_HOME),
+                                             stdin=subprocess.DEVNULL, cwd=ascii_path(TELA_HOME),
                                              env=env, creationflags=NOFLAGS)
                 bind_child(self.proc)
             except Exception as e:
@@ -1512,6 +1862,10 @@ class TelaServe:
                     else:
                         zh, raw = tela_errors.explain_tail(list(self.log)[-8:])
                         self.error = tela_fail_hint(tail) or (f"tela 启动失败：{zh}" + (f"（原文：{raw[-300:]}）" if raw else ""))
+                        if any(re.search(r"No mapping for the Unicode|error 1113", x, re.I) for x in self.log):
+                            d = codepage_diag(getattr(self, "last_launch", None))
+                            self.error += "\n" + d
+                            self._push("[编码诊断] " + d)
                 return False
             if self.fetch_health().get("ready"):
                 with self.lock:
@@ -1600,18 +1954,49 @@ def stage_from_log(lines, prev):
     return stage
 
 
-def win_from_log(lines):
-    """分窗口生成时 tela 打的日志：context_window ... windows=3 / window_step ... window=2/3 step=1/6。
-    返回 [正在跑的窗口, 窗口数, 这个窗口跑完的步数, 总步数]；没分窗口返回 None。"""
-    w = None
+def win_from_log(lines, prev=None):
+    """分窗口生成时 tela 打的日志，两种跑法：
+      phase=seq   一个窗口接一个窗口跑：window_step phase=seq window=2/3 step=1/6 ms=…
+      phase=joint 所有窗口一起，每一步同时推进：window_step phase=joint step=3/6 windows=4 ms=…
+    context_window … windows=4 … seq_steps=k/S：前 k 步一个窗口一个窗口跑，后面的步数所有窗口一起跑。
+    返回 {n 窗口数, steps 步数, phase, w 正在跑的窗口(joint 为 0), s 这一段跑完的步数, frac 采样完成比例, unit_ms 一份活的耗时}；没分窗口返回 None。
+    进度按「窗口×步」计：seq 一行算 1 份，joint 一行算 n 份，总共 n×steps 份。"""
+    w = dict(prev) if prev else None
     for line in lines:
-        m = re.search(r"window_step\b.*?\bwindow=(\d+)/(\d+)\s+step=(\d+)/(\d+)", line)
+        m = re.search(r"context_window\b.*?\bwindows=(\d+)(?:.*?\bseq_steps=(\d+)/(\d+))?", line)
         if m:
-            w = [int(x) for x in m.groups()]
+            n = int(m.group(1))
+            w = {"n": n, "steps": int(m.group(3) or 0), "seq": int(m.group(2) or 0), "phase": "", "w": 0, "s": 0, "frac": 0.0, "unit_ms": 0}
             continue
-        m = re.search(r"context_window\b.*?\bwindows=(\d+)", line)
-        if m and not w:
-            w = [0, int(m.group(1)), 0, 0]
+        m = re.search(r"window_step\b(.*)", line)
+        if not m:
+            continue
+        t = m.group(1)
+        g = lambda k: re.search(k, t)
+        st = g(r"\bstep=(\d+)/(\d+)")
+        if not st:
+            continue
+        s, S = int(st.group(1)), int(st.group(2))
+        wn = g(r"\bwindow=(\d+)/(\d+)")
+        nw = g(r"\bwindows=(\d+)")
+        n = int(wn.group(2)) if wn else int(nw.group(1)) if nw else (w or {}).get("n", 1)
+        ms = g(r"\bms=([\d.]+)")
+        ms = float(ms.group(1)) if ms else 0.0
+        if not w:
+            w = {"n": n, "steps": S, "seq": S if wn else 0}
+        w["n"], w["steps"] = n, S
+        joint = "phase=joint" in t or not wn
+        seq = w.get("seq") or 0
+        if joint:
+            done = seq * n + max(0, s - seq) * n
+            w.update(phase="joint", w=0, s=s, unit_ms=ms / max(1, n))
+        else:
+            k = int(wn.group(1))
+            if not seq or seq < s:
+                seq = w["seq"] = S if not seq else max(seq, s)
+            done = (k - 1) * seq + s
+            w.update(phase="seq", w=k, s=s, unit_ms=ms)
+        w["frac"] = min(1.0, done / max(1, n * S))
     return w
 
 
@@ -1919,6 +2304,8 @@ def _expand_prompt(tab, req, look="", scene_from_card=None, env=""):
     if not npic or not nvid:
         return None
     audio = req.get("audio") or "forced"
+    if str(audio).startswith("forced:"):                    # 原片声音只锁一段，也算“原片声音”
+        audio = "forced"
     forced = audio == "forced"
     transfer = bool(TRANSFER_RE.search(text)) and not REPLACE_RE.search(text)
     scene_pic = None
@@ -2100,6 +2487,7 @@ def run_job(job):
         job["stage"] = "截取视频"
         log(f"截取参考视频 {float(trim['start']):.1f}–{float(trim['end']):.1f}s")
         new = trim_video(trim["path"], trim["start"], trim["end"], job["id"], trim.get("need"))
+        job["_trim_raw"] = new           # 没模糊过的片段：ControlNet 从这里提边缘
         if job.get("blur"):
             job["stage"] = "脸部模糊"
             log("脸部模糊：逐帧找脸…")
@@ -2129,6 +2517,8 @@ def run_job(job):
             # 一律给完整文件路径（中文换成英文的）：按名字找时 tela 只看启动那会儿的模型目录，之后新做的会找不到
             tgt = ascii_path(refmod_dir() / f"{nm}.safetensors")
             req["options"] = list(req["options"]) + [f"refmod={tgt}:{st:g}:{cp}"]
+    if job.get("extras"):
+        req = apply_extras(job, req, inp)
     prof = job["profile"]
     want = (prof["checkpoint"], tuple(lora_key(l) for l in prof["loras"]))
     spark_now = "off" if SETTINGS.get("spark") == "off" else "on"
@@ -2216,6 +2606,100 @@ def run_job(job):
     job["poster"] = make_poster(out, "image" if ext == ".png" else "video")
 
 
+def edge_video(src, jid):
+    """参考片段 → 黑底白线的边缘视频（近似 Canny），给 ControlNet 当结构参考。"""
+    out = CACHE / f"edges_{time.strftime('%Y%m%d_%H%M%S')}_{jid[:6]}.mp4"
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-an", "-vf", "edgedetect=low=0.08:high=0.22:mode=wires,format=yuv420p",
+             "-c:v", "libx264", "-crf", "12", "-preset", "fast", str(out)], timeout=900)
+    if not out.exists():
+        raise RuntimeError("从参考视频提取边缘失败：" + r.stderr.decode("utf-8", "replace")[-200:])
+    return str(out)
+
+
+def apply_extras(job, req, inp):
+    """0.5.20 的新功能：latent 放大二采、像素超分、ControlNet、dial。界面只传 models 下的相对路径，这里换成完整路径拼进 options。"""
+    ex = job.get("extras") or {}
+    caps = tela_caps()
+    opts = list(req.get("options") or [])
+    num = lambda v, lo, hi, d: max(lo, min(hi, float(v))) if str(v).strip() not in ("", "None") else d
+    lup, ups, cn = ex.get("lup"), ex.get("ups"), ex.get("cn")
+    if lup and ups:
+        if not ups.get("after"):
+            raise RuntimeError("latent 二采和像素超分只能选一个")
+        # tela 不让二采和超分在同一次里跑：这一次只做二采，出片后再排一条超分接着做（worker 里接上）
+        if not caps.get("ups"):
+            raise RuntimeError("现在的 tela 内核不支持超分，要 0.5.19 以上")
+        ups_option(ups)                      # 先试一遍，缺模型现在就报，不等二采跑完
+        job["then_ups"] = dict(ups)
+        ups = None
+        log("二采后接着超分：这一次先出二采的片子，完成后自动排一条超分")
+    if lup:
+        if not caps.get("lup"):
+            raise RuntimeError("现在的 tela 内核不支持 latent 二采，要 0.5.20 以上")
+        if any(str(o).startswith("remake=") for o in opts):
+            raise RuntimeError("Viggle Remake 不能和 latent 二采一起用（tela 不支持），把二采关掉")
+        spec = extra_path(lup.get("file"))
+        sc = num(lup.get("scale"), 1.0, 4.0, 1.5)
+        spec += f":x{sc:g}"
+        mode = lup.get("mode") or "split"
+        if mode == "split":
+            s1, s2 = int(lup.get("s1") or 0), int(lup.get("s2") or 0)
+            if s1 < 1 or s2 < 1:
+                raise RuntimeError("latent 二采：一采、二采步数都要至少 1 步")
+            spec += f":{s1}+{s2}"
+            if lup.get("split"):
+                spec += f":split={num(lup['split'], 0.01, 0.99, 0.5):g}"
+            # 分段模式下总步数 = 一采 + 二采；sigma 表照这个步数重新给
+            opts = [o for o in opts if not str(o).startswith("knots=")]
+            if lup.get("knots"):
+                opts.append("knots=" + str(lup["knots"]))
+            req.pop("steps", None)
+            if not lup.get("knots"):
+                req["steps"] = s1 + s2
+        elif mode == "refine":
+            spec += f":denoise={num(lup.get('denoise'), 0.05, 1.0, 0.55):g}"
+        opts.append("latent-upscaler=" + spec)
+        log(f"latent 二采：{Path(lup.get('file')).name} ×{sc:g} · " + ({"split": f"分段 {lup.get('s1')}+{lup.get('s2')}", "refine": f"重采 denoise {lup.get('denoise')}"}.get(mode, "只放大")))
+    if ups:
+        if not caps.get("ups"):
+            raise RuntimeError("现在的 tela 内核不支持超分，要 0.5.19 以上")
+        name = str(ups.get("name") or "relayvsr")
+        o = ups_option(ups)
+        opts.append(o)
+        log(f"出片后超分：{UPS_NAMES.get('relayvsr' if name == 'relayvsr-x2' else name, name)}（{ups_label(o)}）")
+    if cn:
+        if not caps.get("cn"):
+            raise RuntimeError("现在的 tela 内核不支持 ControlNet，要 0.5.20 以上")
+        if inp:
+            raise RuntimeError("ControlNet 不能和局部重绘一起用（tela 不支持），关掉其中一个")
+        if int(req.get("window_frames") or 0) > 0 and int(req.get("frames") or 0) > int(req.get("window_frames") or 0):
+            raise RuntimeError("ControlNet 不能和长视频分窗口一起用（tela 不支持），关掉分窗口或把时长缩到一个窗口以内")
+        st, a, b = num(cn.get("strength"), 0, 3, 1), num(cn.get("start"), 0, 1, 0), num(cn.get("end"), 0, 1, 1)
+        if b <= a:
+            raise RuntimeError("ControlNet：结束要比开始晚")
+        media = cn.get("media") or ""
+        if media == "edges":
+            src = job.get("_trim_raw")
+            if not src:
+                raise RuntimeError("ControlNet 选了「用参考视频的边缘」，但没有参考视频")
+            job["stage"] = "提取边缘"
+            log("ControlNet：从参考视频提取边缘…")
+            media = edge_video(src, job["id"])
+        elif not media or not Path(media).is_file():
+            raise RuntimeError("ControlNet：先放一张控制图或一段控制视频（深度、骨骼或边缘）")
+        opts += [f"controlnet={extra_path(cn.get('file'))}:{st:g}:{a:g}:{b:g}", f"control={ascii_path(Path(media))}"]
+        log(f"ControlNet：{Path(cn.get('file')).name} · 强度 {st:g} · {a:g}–{b:g}")
+    for d in ex.get("dials") or []:
+        if not caps.get("dial"):
+            raise RuntimeError("现在的 tela 内核不支持 dial，要 0.5.20 以上")
+        if not d.get("file"):
+            continue
+        opts.append(f"dial={extra_path(d['file'])}:{num(d.get('strength'), -5, 5, 1):g}" + (":hold" if d.get("hold") else ""))
+    if opts:
+        req["options"] = opts
+    return req
+
+
 def worker():
     while True:
         with QUEUE_LOCK:
@@ -2238,20 +2722,32 @@ def worker():
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
                                        "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at", "fix_of",
-                                       "inpaint", "refmods", "autofix")}
+                                       "inpaint", "refmods", "autofix", "extras", "ups_of")}
         rec["star"] = False
         with HIST_LOCK:
             HISTORY.insert(0, rec)
         save_history()
+        nxt = job.get("then_ups") if job["status"] == "done" else None
         if job.get("autofix") and job["status"] == "done":
             try:
                 fx = make_fix_job(rec)
+                if nxt:
+                    fx["then_ups"], nxt = nxt, None    # 要修脸的：修完再超分
                 with QUEUE_LOCK:
                     QUEUE.insert(0, fx)                       # 紧接着修这一条，不排到别的任务后面
                     QUEUE_LOCK.notify()
                 log(f"出片后自动修脸：{Path(rec.get('out') or '').name} 排进队列")
             except Exception as e:
                 log(f"自动修脸没排上：{e}")
+        if nxt:
+            try:
+                uj = make_ups_job(rec, str(nxt.get("name") or "relayvsr"), nxt)
+                with QUEUE_LOCK:
+                    QUEUE.insert(0, uj)                       # 紧接着超分，不排到别的任务后面
+                    QUEUE_LOCK.notify()
+                log(f"第 2 段：{UPS_NAMES.get(nxt.get('name') or 'relayvsr', nxt.get('name'))} 超分 {Path(rec.get('out') or '').name}，排进队列")
+            except Exception as e:
+                log(f"二采后的超分没排上：{e}")
         try:
             chain_done(job)
         except Exception as e:
@@ -2270,7 +2766,19 @@ def job_brief(job):
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
         "thumb": job.get("thumb"), "chain": job.get("chain"),
+        "steps": req_steps(req), "windowed": bool(req.get("window_frames")),
     }
+
+
+def req_steps(req):
+    """这次采样几步：knots 有几个点就是几步减一；没写就看 steps；都没有返回 None（tela 默认）。"""
+    for o in req.get("options") or []:
+        if str(o).startswith("knots="):
+            return max(1, len(str(o)[6:].split(",")) - 1)
+    try:
+        return int(req.get("steps")) or None
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------------------------------------------------------------- HTTP
@@ -2379,7 +2887,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
+                                   "own_models": str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "model_links": MODEL_LINKS,
                                    "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", "")})
         if path == "/api/refmods":
@@ -2394,6 +2902,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(self.status())
         if path == "/api/log":
             return self.send_json({"ok": True, "lines": list(TELA.log)[-300:]})
+        if path == "/api/agent/next":
+            # 界面来取 AI 的操作：最多等 20 秒；顺便记下界面还开着
+            with AGENT["cv"]:
+                AGENT["seen"] = time.time()
+                end = time.time() + 20
+                while not AGENT["q"] and time.time() < end:
+                    AGENT["cv"].wait(end - time.time())
+                    AGENT["seen"] = time.time()
+                cmd = AGENT["q"].popleft() if AGENT["q"] else None
+            return self.send_json({"ok": True, "cmd": cmd})
+        if path == "/api/agent/ping":
+            return self.send_json({"ok": True, "ui": time.time() - AGENT["seen"] < 30, "version": app_version(), "port": int(SETTINGS["webui_port"])})
         if path == "/api/history":
             with HIST_LOCK:
                 items = list(HISTORY[:500])
@@ -2432,11 +2952,14 @@ class Handler(BaseHTTPRequestHandler):
                     cur["stage"] = stage_from_log(seen, cur.get("stage", "编码"))
                     w = win_from_log(seen)
                     if w:
+                        old = cur.get("win") or {}
+                        if w.get("frac") != old.get("frac") or w.get("n") != old.get("n"):
+                            cur["win_t"] = time.time()            # 这一份活刚跑完的时间，界面用它在两行日志之间平滑地走
                         cur["win"] = w
-                        if w[0] and cur["stage"] in ("编码", "准备"):
+                        if w.get("phase") and cur["stage"] in ("编码", "准备"):
                             cur["stage"] = "采样"
                 brief["stage"] = cur["stage"]
-                brief["win"] = cur.get("win")
+                brief["win"] = dict(cur["win"], age=round(time.time() - cur.get("win_t", time.time()), 2)) if cur.get("win") else None
             brief["last_log"] = lines[-1] if lines else ""
         with QUEUE_LOCK:
             queued = [job_brief(j) for j in QUEUE]
@@ -2444,6 +2967,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "ok": True,
             "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health, "multi_audio": tela_caps()["multi_audio"], "new": tela_caps()["new"],
+                     "caps": {k: v for k, v in tela_caps().items() if k not in ("legacy_flag",)}, "driver": GPU.get("driver") or "",
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
@@ -2467,9 +2991,28 @@ class Handler(BaseHTTPRequestHandler):
         data = self.read_body()
         if not data:
             return self.send_json({"ok": False, "error": "空文件"}, 400)
+        same = find_same_input(data, kind_of(name))
+        if same:                                          # 一模一样的文件传过了：直接用那一份，不再多存
+            same["created"] = time.time()
+            save_index()
+            log(f"上传的 {name} 和素材库里的 {same.get('name')} 一模一样，直接用那一份")
+            return self.send_json({"ok": True, **same, "dup": True})
         p = INPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
         p.write_bytes(data)
-        return self.send_json({"ok": True, **register_input(p, name, kind_of(name))})
+        item = register_input(p, name, kind_of(name))
+        item["sha"] = hashlib.sha256(data).hexdigest()
+        save_index()
+        return self.send_json({"ok": True, **item})
+
+    def post_api_cuts(self):
+        """找参考视频里的硬切点，界面上按镜头选截取片段。"""
+        body = self.read_json()
+        src = safe_file(body.get("path", ""))
+        if not src or kind_of(src.name) != "video":
+            return self.send_json({"ok": False, "error": "视频不存在"}, 404)
+        dur = float((probe(src) or {}).get("duration") or 0)
+        cuts = detect_cuts(src, dur, float(body.get("threshold") or 0.3))
+        return self.send_json({"ok": True, "cuts": cuts, "duration": dur})
 
     def post_api_inputs_clear(self):
         """清理素材：把 inputs 里的这份副本挪进工作台自己的回收站，素材库里不再显示。不删文件。"""
@@ -2617,6 +3160,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "有任务正在运行"}, 409)
         return self.send_json(TELA.post("/free", {}, timeout=60))
 
+    def post_api_agent_result(self):
+        body = self.read_json()
+        with AGENT["cv"]:
+            AGENT["seen"] = time.time()
+            if body.get("id"):
+                AGENT["res"][body["id"]] = {"ok": bool(body.get("ok")), **({"data": body.get("data")} if body.get("ok") else {"error": str(body.get("error") or "界面执行失败")})}
+                AGENT["cv"].notify_all()
+        return self.send_json({"ok": True})
+
+    def post_api_agent_ui(self):
+        body = self.read_json()
+        if not body.get("action"):
+            return self.send_json({"ok": False, "error": "缺少 action"}, 400)
+        return self.send_json(agent_ui(str(body["action"]), body.get("args") or {}, body.get("timeout") or 60))
+
     def post_api_jobs(self):
         body = self.read_json()
         tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
@@ -2636,7 +3194,8 @@ class Handler(BaseHTTPRequestHandler):
                "inpaint": body.get("inpaint") if isinstance(body.get("inpaint"), dict) else None,
                "autofix": bool(body.get("autofix")),
                "refmods": [x for x in (body.get("refmods") or []) if isinstance(x, dict) and x.get("name")][:8],
-               "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None}
+               "blur": body.get("blur") if str(body.get("blur") or "") in ("auto", "1", "2", "3", "4", "5") else None,
+               "extras": body.get("extras") if isinstance(body.get("extras"), dict) else None}
         with QUEUE_LOCK:
             QUEUE.append(job)
             QUEUE_LOCK.notify()
@@ -2720,6 +3279,23 @@ class Handler(BaseHTTPRequestHandler):
             QUEUE_LOCK.notify()
             n = len(QUEUE) + (1 if CURRENT["job"] else 0)
         log(f"收到修脸任务 {job['id'][:6]}：{Path(src['out']).name}" + (f"，排在第 {n} 个" if n > 1 else ""))
+        return self.send_json({"ok": True, "id": job["id"]})
+
+    def post_api_upscale(self):
+        """给历史里的一条成片单独超分。"""
+        body = self.read_json()
+        with HIST_LOCK:
+            src = next((h for h in HISTORY if h.get("id") == body.get("id")), None)
+        if not src:
+            return self.send_json({"ok": False, "error": "找不到这条记录"}, 404)
+        try:
+            job = make_ups_job(src, str(body.get("name") or "relayvsr"), body.get("params") or {})
+        except RuntimeError as e:
+            return self.send_json({"ok": False, "error": str(e)}, 400)
+        with QUEUE_LOCK:
+            QUEUE.append(job)
+            QUEUE_LOCK.notify()
+        log(f"收到超分任务 {job['id'][:6]}：{Path(src['out']).name} · {UPS_NAMES[body.get('name') or 'relayvsr']}")
         return self.send_json({"ok": True, "id": job["id"]})
 
     def post_api_refmods_build(self):
@@ -2874,8 +3450,8 @@ class Handler(BaseHTTPRequestHandler):
             if g and not g.isdigit():
                 return self.send_json({"ok": False, "error": "显卡编号不对"})
             SETTINGS["gpu"] = g
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant"):
-            if k in body:
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse"):
+            if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)
         return self.send_json({"ok": True, "settings": SETTINGS,

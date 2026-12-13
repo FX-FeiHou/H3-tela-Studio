@@ -31,6 +31,7 @@ tela*.dll
 _release/
 _backup/
 _download/
+_announce/
 __pycache__/
 *.pyc
 *.log
