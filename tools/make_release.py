@@ -61,7 +61,7 @@ AI 控制（MCP）
 本软件免费，仅限非商业使用。源码和新版本：https://github.com/FX-FeiHou/H3-tela-Studio
 包里带的第三方组件各按各的许可：
   tela 引擎    bin\\LICENSE-tela.txt（Sfumato Source-Available Community License）
-               引擎用到的第三方库见 bin\\THIRD_PARTY_NOTICES-tela.txt
+               引擎用到的第三方库见 bin\\THIRD_PARTY_NOTICES-tela.txt，引擎带的 FFmpeg 库见 bin\\LICENSE-LGPL-2.1-tela.txt
   FFmpeg       ffmpeg\\LICENSE.txt（GPLv3），来源见 ffmpeg\\README.txt
   Python       python\\LICENSE.txt
   WebView2     desktop\\lib\\WebView2-LICENSE.txt
@@ -129,6 +129,8 @@ def main():
         shutil.copy2(ROOT / "third_party" / "tela-LICENSE.txt", dest / "bin" / "LICENSE-tela.txt")
         if (ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt").is_file():      # 0.5 以后的引擎带的第三方库声明
             shutil.copy2(ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt", dest / "bin" / "THIRD_PARTY_NOTICES-tela.txt")
+        if (ROOT / "third_party" / "tela-LICENSE.LGPL-2.1.txt").is_file():         # 0.5.24 起引擎自带 FFmpeg 库（LGPL）
+            shutil.copy2(ROOT / "third_party" / "tela-LICENSE.LGPL-2.1.txt", dest / "bin" / "LICENSE-LGPL-2.1-tela.txt")
     wl = HERE / "launcher" / "webview2" / "WebView2-LICENSE.txt"
     if wl.is_file():
         shutil.copy2(wl, dest / "desktop" / "lib" / wl.name)

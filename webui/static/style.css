@@ -544,7 +544,7 @@ html.theme-dark .seg button.on { background:#34304a; color:#fff; }
 .wh-swap:hover { color:var(--accent); border-color:var(--accent-line); transform:rotate(180deg); }
 
 input[type=range] { -webkit-appearance:none; appearance:none; width:100%; height:20px; background:none; margin:0; cursor:pointer; }
-input[type=range]::-webkit-slider-runnable-track { height:6px; border-radius:6px; background:linear-gradient(90deg, #8f74e8, #c56fb2) 0 0/var(--p,50%) 100% no-repeat, var(--soft); }
+input[type=range]::-webkit-slider-runnable-track { height:6px; border-radius:6px; background:linear-gradient(90deg, #8f74e8, #c56fb2) 0 0/var(--p,50%) 100% no-repeat, color-mix(in srgb, var(--text) 15%, transparent); }
 input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:18px; height:18px; margin-top:-6px; border-radius:50%; background:#fff; border:0; box-shadow:0 0 0 4px color-mix(in srgb, #9c8cf0 30%, transparent), 0 2px 6px rgba(0,0,0,.3); transition:transform .14s; }
 input[type=range]:hover::-webkit-slider-thumb { transform:scale(1.1); }
 .ticks { display:flex; justify-content:space-between; font-size:11.5px; color:var(--faint); margin-top:4px; font-variant-numeric:tabular-nums; }
@@ -1439,3 +1439,77 @@ html:not(.theme-dark) .wtpl b { color:#c46a00; }
 .avatar .ver { position:absolute; left:50%; bottom:-7px; transform:translateX(-50%); padding:0 5px; border-radius:999px; font-size:9.5px; line-height:14px; font-weight:600; letter-spacing:.02em;
   color:var(--muted); background:var(--card); border:1px solid var(--line-2); white-space:nowrap; pointer-events:none; opacity:.85; }
 .avatar .ver:empty { display:none; }
+
+/* 续写 / 配音弹窗 */
+.form-box .f { margin-top:10px; }
+.form-box .row { display:flex; gap:12px; }
+.chk { display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text); margin-top:6px; cursor:pointer; }
+.chk input { accent-color:var(--accent); }
+.hint.warn { color:#e0703a; }
+
+/* 云端模式（千里云、晨羽云等 Linux 容器）：没有本机文件夹可开 */
+.cloud #bOut, .cloud #libDir, .cloud #s_out { display: none !important; }
+
+/* 配套 Skills */
+.sk-grid { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; margin-top:12px; }
+.sk-card { display:flex; flex-direction:column; padding:0; border-radius:16px; overflow:hidden; text-align:left; cursor:pointer; color:var(--text);
+  background:var(--card-2, var(--card)); border:1px solid var(--line); transition:transform .18s, border-color .18s, box-shadow .18s; }
+.sk-card:hover { transform:translateY(-2px); border-color:var(--accent-line, var(--accent)); box-shadow:0 14px 30px -18px rgba(120,90,255,.6); }
+.sk-cover { height:96px; overflow:hidden; background:linear-gradient(135deg, #6d5bd0, #c56fb2); }
+.sk-cover img { width:100%; height:100%; object-fit:cover; object-position:center 18%; display:block; transition:transform .4s; }
+.sk-card:hover .sk-cover img { transform:scale(1.05); }
+.sk-dance img { object-position:center 0%; } .sk-mv img { object-position:center 40%; } .sk-human img { object-position:center 0%; } .sk-drama img { object-position:center 10%; }
+.sk-body { display:flex; flex-direction:column; gap:5px; padding:10px 12px 12px; }
+.sk-meta { display:flex; align-items:center; justify-content:space-between; }
+.sk-tag { font-size:11px; font-weight:700; padding:1px 9px; border-radius:999px; background:var(--accent-soft); color:var(--accent); }
+.sk-ver { font-size:11px; color:var(--muted); font-weight:600; margin-left:8px; }
+.sk-body b { font-size:14px; }
+.sk-sum { font-size:11.5px; color:var(--muted); line-height:1.45; min-height:17px; }
+.sk-sum em { font-style:normal; color:#f0a04b; }
+.sk-go { display:flex; align-items:center; gap:5px; font-size:12px; font-weight:700; color:var(--accent); margin-top:2px; }
+.sk-box { width:min(560px, 94vw); max-height:88vh; overflow:auto; }
+.sk-head { display:flex; gap:14px; align-items:flex-start; }
+.sk-head h3 { font-size:17px; }
+.sk-head p { margin:5px 0 0; line-height:1.55; }
+.sk-thumb { flex:none; width:74px; height:74px; border-radius:14px; overflow:hidden; background:linear-gradient(135deg, #6d5bd0, #c56fb2); }
+.sk-thumb img { width:100%; height:100%; object-fit:cover; object-position:center 18%; }
+.sk-x { margin-left:auto; flex:none; border:0; background:none; color:var(--muted); cursor:pointer; padding:4px; border-radius:8px; }
+.sk-x:hover { color:var(--text); background:var(--hover); }
+.sk-sub { margin:14px 0 10px; font-size:12px; color:var(--muted); line-height:1.55; }
+.sk-clients { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:10px; }
+.sk-cl { display:flex; align-items:center; gap:10px; padding:10px 11px; border-radius:14px; border:1px solid var(--line); background:var(--soft); min-width:0; }
+.sk-cl.off { opacity:.45; }
+.sk-logo { position:relative; flex:none; width:34px; height:34px; border-radius:9px; overflow:hidden; display:grid; place-items:center; background:var(--hover); }
+.sk-logo i { font-style:normal; font-weight:800; font-size:15px; color:var(--muted); }
+.sk-logo img { position:absolute; inset:4px; width:26px; height:26px; object-fit:contain; background:var(--card); border-radius:6px; }
+.sk-cl-t { display:flex; flex-direction:column; gap:2px; min-width:0; flex:1; }
+.sk-cl-t b { font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.sk-st { font-size:11px; color:var(--muted); }
+.sk-st.ok { color:var(--ok, #4cc38a); } .sk-st.up { color:#f0a04b; }
+.sk-cl-b { display:flex; gap:5px; flex:none; }
+.sk-cl-b .gbtn { height:28px; padding:0 11px; font-size:12px; }
+.sk-cl-b .sk-del { padding:0 8px; }
+.sk-wait { font-size:12px; color:var(--muted); }
+.sk-box .ask-foot a.gbtn { text-decoration:none; }
+@media (max-width:520px) { .sk-clients { grid-template-columns:1fr; } }
+
+/* 时长：滑块旁边可以直接输入秒数 */
+.f .lb .dur-in { display:flex; align-items:center; gap:5px; min-width:0; }
+.dur-n { width:64px; height:26px; padding:0 4px 0 8px; border-radius:8px; text-align:right; font-weight:700; color:var(--text); }
+.dur-in > span:not(.val) { color:var(--muted); }
+
+/* 配套 Skills 有新版本：设置按钮、页签、卡片上的红点 */
+#bSet.has-sk:not(.has-upd)::after { content:''; position:absolute; top:6px; right:6px; width:9px; height:9px; border-radius:50%; background:#f0565a; box-shadow:0 0 0 2px var(--card); }
+.set-tabs button.has-dot { position:relative; }
+.set-tabs button.has-dot::after { content:''; display:inline-block; vertical-align:top; width:6px; height:6px; margin:3px 0 0 3px; border-radius:50%; background:#f0565a; }
+.sk-card { position:relative; }
+.sk-upd { position:absolute; top:8px; right:8px; z-index:1; padding:2px 8px 2px 16px; border-radius:99px; font-style:normal; font-size:11px; font-weight:700; color:#fff; background:rgba(20,14,40,.72); backdrop-filter:blur(6px); }
+.sk-upd::before { content:''; position:absolute; left:7px; top:50%; width:6px; height:6px; margin-top:-3px; border-radius:50%; background:#f0565a; }
+
+/* 窗口大小滑杆：轨道粗一点、刻度带小竖线，一眼能看出是可以拖的 */
+input.rng-win { height:26px; }
+input.rng-win::-webkit-slider-runnable-track { height:8px; box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--text) 12%, transparent); }
+input.rng-win::-webkit-slider-thumb { width:20px; height:20px; margin-top:-6px; }
+.ticks.at.notch { margin-top:6px; height:20px; }
+.ticks.at.notch span { top:6px; }
+.ticks.at.notch span::before { content:''; position:absolute; left:50%; top:-7px; width:1px; height:5px; background:color-mix(in srgb, var(--text) 30%, transparent); }

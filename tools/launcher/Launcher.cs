@@ -191,23 +191,46 @@ sealed class Service : IDisposable {
 }
 
 // ---------------------------------------------------------------- 启动画面
-// 深色底 + 中间一团紫色光晕，头像图形（不带图标的方块底），渐变字标 H3-tela Studio。全部自己画，窗口多大都居中。
+// 深色底 + 紫色光晕，头像（不带图标的方块底），渐变字标 H3-tela Studio。全部自己画，窗口多大都居中。
+// 动效「星光汇聚」：星点从四周飞向中心汇成光晕，头像淡入，字标逐字浮现；之后星点闪烁、头像周围不时闪出小星星，直到工作台加载好。
 sealed class Splash : Control {
     readonly Image mascot;
     readonly string version;
     string note = "正在启动工作台…"; bool long_, error;
     const float MascotBody = 360f, MascotPad = 144f;          // splash-mascot.png：头像本体高 360，四周留 144 的柔光边
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer { Interval = 33 };
+    struct Star { public float A, D, S, Delay, Tw, R; public Color C; }
+    readonly Star[] stars;
+    static readonly Color[] StarColors = { Color.FromArgb(255, 227, 163), Color.FromArgb(196, 160, 255), Color.FromArgb(255, 159, 200), Color.FromArgb(95, 212, 255) };
 
     public Splash() {
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         try { using (var st = typeof(Splash).Assembly.GetManifestResourceStream("splash-mascot.png")) if (st != null) mascot = Image.FromStream(st); } catch { }
         try { version = "v" + System.Text.RegularExpressions.Regex.Replace(UpdateCore.Installed(Entry.Root), @"^(\d+\.\d+)\.0$", "$1"); } catch { version = ""; }
+        var rnd = new Random(7);
+        stars = new Star[140];
+        for (int i = 0; i < stars.Length; i++)
+            stars[i] = new Star { A = (float)(rnd.NextDouble() * 7), D = 600 + (float)rnd.NextDouble() * 500, S = .8f + (float)rnd.NextDouble() * 2,
+                                  Delay = (float)rnd.NextDouble() * .5f, Tw = (float)(rnd.NextDouble() * 7), R = 40 + (float)rnd.NextDouble() * 230, C = StarColors[i % 4] };
+        tick.Tick += delegate { Invalidate(); };
+        tick.Start();
     }
+    protected override void OnVisibleChanged(EventArgs e) {
+        base.OnVisibleChanged(e);
+        if (Visible) tick.Start(); else tick.Stop();               // 工作台出来后启动画面藏起来，动画也停掉
+    }
+    protected override void Dispose(bool disposing) { if (disposing) tick.Dispose(); base.Dispose(disposing); }
     // 换底下那行字。多行的说明（报错、没有 WebView2）改放到字标下面，能折行
     public void Say(string text, bool isError) { note = text ?? ""; error = isError; long_ = true; Invalidate(); }
 
+    static float Cl(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+    static float P(float t, float a, float b) { return Cl((t - a) / (b - a)); }
+    static float Out(float x) { return 1 - (float)Math.Pow(1 - x, 3); }
+    static int A255(float a) { return (int)Math.Round(Cl(a) * 255); }
     static Font F(string family, float px, FontStyle st) { return new Font(family, Math.Max(1f, px), st, GraphicsUnit.Pixel); }
     static void Glow(Graphics g, float cx, float cy, float r, Color c) {
+        if (r < 1 || c.A == 0) return;
         using (var path = new System.Drawing.Drawing2D.GraphicsPath()) {
             path.AddEllipse(cx - r, cy - r, r * 2, r * 2);
             using (var b = new System.Drawing.Drawing2D.PathGradientBrush(path)) {
@@ -217,35 +240,102 @@ sealed class Splash : Control {
             }
         }
     }
+    // 四角小星星（和头像图里的一样），s = 半径
+    static void Sparkle(Graphics g, float x, float y, float s, Color c, float a) {
+        if (a <= 0 || s <= 0) return;
+        var pts = new PointF[] { new PointF(x, y - s), new PointF(x + s * .32f, y), new PointF(x, y + s), new PointF(x - s * .32f, y) };
+        using (var path = new System.Drawing.Drawing2D.GraphicsPath()) {
+            for (int i = 0; i < 4; i++) {                             // 每段向中心凹的曲线（二次曲线换成三次）
+                PointF p0 = pts[i], p2 = pts[(i + 1) % 4];
+                path.AddBezier(p0, new PointF(p0.X + (x - p0.X) * 2 / 3f, p0.Y + (y - p0.Y) * 2 / 3f),
+                               new PointF(p2.X + (x - p2.X) * 2 / 3f, p2.Y + (y - p2.Y) * 2 / 3f), p2);
+            }
+            using (var b = new SolidBrush(Color.FromArgb(A255(a), c))) g.FillPath(b, path);
+        }
+        using (var path = new System.Drawing.Drawing2D.GraphicsPath()) {
+            float h = s * .8f, w = s * .3f;
+            var q = new PointF[] { new PointF(x - h, y), new PointF(x, y - w), new PointF(x + h, y), new PointF(x, y + w) };
+            for (int i = 0; i < 4; i++) {
+                PointF p0 = q[i], p2 = q[(i + 1) % 4];
+                path.AddBezier(p0, new PointF(p0.X + (x - p0.X) * 2 / 3f, p0.Y + (y - p0.Y) * 2 / 3f),
+                               new PointF(p2.X + (x - p2.X) * 2 / 3f, p2.Y + (y - p2.Y) * 2 / 3f), p2);
+            }
+            using (var b = new SolidBrush(Color.FromArgb(A255(a), c))) g.FillPath(b, path);
+        }
+    }
     protected override void OnPaintBackground(PaintEventArgs e) { }
     protected override void OnPaint(PaintEventArgs e) {
         var g = e.Graphics; int W = ClientSize.Width, H = ClientSize.Height;
         g.Clear(Color.FromArgb(9, 7, 15));
         if (W < 10 || H < 10) return;
+        float t = (float)clock.Elapsed.TotalSeconds;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAlias;
         float k = Math.Max(.8f, Math.Min(1.6f, Math.Min(W / 1440f, H / 860f) * 1.05f)) * Math.Max(1f, g.DpiX / 96f) / (g.DpiX > 96 ? 1.1f : 1f);
-        float cx = W / 2f, cy = H / 2f;
-        Glow(g, cx, cy - 40 * k, 560 * k, Color.FromArgb(235, 58, 30, 112));
-        Glow(g, cx, cy - 60 * k, 260 * k, Color.FromArgb(130, 118, 62, 190));
-        if (mascot != null) {
-            float body = 150 * k, s = body / MascotBody, iw = mascot.Width * s, ih = mascot.Height * s;
-            g.DrawImage(mascot, cx - iw / 2, cy - 92 * k - ih / 2, iw, ih);
+        float cx = W / 2f, cy = H / 2f, my = cy - 92 * k;
+
+        // 光晕：随星点汇聚变亮、变大
+        float ga = .3f + .7f * Out(P(t, .5f, 1.2f)), gs = .7f + .3f * Out(P(t, .5f, 1.3f));
+        Glow(g, cx, cy - 40 * k, 560 * k * gs, Color.FromArgb(A255(.92f * ga), 58, 30, 112));
+        Glow(g, cx, cy - 60 * k, 260 * k * gs, Color.FromArgb(A255(.5f * ga), 118, 62, 190));
+
+        // 星点：从远处飞到头像周围，到位后闪烁、缓缓公转
+        foreach (var s in stars) {
+            float q = Out(P(t, s.Delay, s.Delay + .9f)), d = (s.D + (s.R - s.D) * q) * k, ang = s.A + q * .6f + t * .05f;
+            float x = cx + (float)Math.Cos(ang) * d * 1.25f, y = my + (float)Math.Sin(ang) * d * .8f;
+            float tw = q >= 1 ? .35f + .65f * (float)Math.Pow(Math.Abs(Math.Sin(t * 1.5f + s.Tw)), 3) : q;
+            float r = s.S * k;
+            using (var b = new SolidBrush(Color.FromArgb(A255(tw * .9f), s.C))) g.FillEllipse(b, x - r, y - r, r * 2, r * 2);
         }
+
+        if (mascot != null) {
+            float ma = P(t, .8f, 1.1f), ms = .85f + .15f * Out(P(t, .8f, 1.3f));
+            if (ma > 0) {
+                float body = 150 * k * ms, sc = body / MascotBody, iw = mascot.Width * sc, ih = mascot.Height * sc;
+                var cm = new System.Drawing.Imaging.ColorMatrix { Matrix33 = ma };
+                using (var ia = new System.Drawing.Imaging.ImageAttributes()) {
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(mascot, new Rectangle((int)(cx - iw / 2), (int)(my - ih / 2), (int)iw, (int)ih), 0, 0, mascot.Width, mascot.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+        }
+        // 头像周围的小星星，轮流闪一下
+        if (t > 1.2f) {
+            float[][] sp = { new[] { -118f, -40f, 0f }, new[] { 112f, -64f, .9f }, new[] { -86f, 62f, 1.7f }, new[] { 128f, 40f, 2.5f } };
+            foreach (var v in sp) {
+                float q = ((t - 1.2f + v[2]) % 3.2f) / .7f;
+                if (q > 1) continue;
+                float a = (float)Math.Sin(q * Math.PI);
+                Sparkle(g, cx + v[0] * k, my + v[1] * k, (9 + 7 * a) * k, v[2] > 1.5f ? Color.FromArgb(255, 204, 102) : Color.FromArgb(230, 216, 255), a);
+            }
+        }
+
         var fmt = System.Drawing.StringFormat.GenericTypographic;
         using (var f1 = F("Segoe UI Semibold", 38 * k, FontStyle.Regular)) using (var f2 = F("Segoe UI Light", 22 * k, FontStyle.Regular)) {
-            SizeF a = g.MeasureString("H3-tela", f1, 4000, fmt), b = g.MeasureString("Studio", f2, 4000, fmt);
+            const string word = "H3-tela";
+            SizeF a = g.MeasureString(word, f1, 4000, fmt), b = g.MeasureString("Studio", f2, 4000, fmt);
             float gap = 10 * k, x = cx - (a.Width + gap + b.Width) / 2, baseY = cy + 50 * k;
             float asc1 = f1.Size * f1.FontFamily.GetCellAscent(f1.Style) / f1.FontFamily.GetEmHeight(f1.Style);
             float asc2 = f2.Size * f2.FontFamily.GetCellAscent(f2.Style) / f2.FontFamily.GetEmHeight(f2.Style);
-            using (var gb = new System.Drawing.Drawing2D.LinearGradientBrush(new RectangleF(x - 1, baseY - asc1, a.Width + 2, a.Height), Color.White, Color.FromArgb(196, 160, 255), 0f))
-                g.DrawString("H3-tela", f1, gb, x, baseY - asc1, fmt);
-            using (var sb = new SolidBrush(Color.FromArgb(150, 132, 190))) g.DrawString("Studio", f2, sb, x + a.Width + gap, baseY - asc2, fmt);
+            var box = new RectangleF(x - 1, baseY - asc1, a.Width + 2, a.Height);
+            float px = x;
+            for (int i = 0; i < word.Length; i++) {                   // 逐字浮现
+                float la = Out(P(t, 1.0f + i * .06f, 1.35f + i * .06f));
+                string ch = word.Substring(i, 1);
+                float cw = g.MeasureString(word.Substring(0, i + 1), f1, 4000, fmt).Width - g.MeasureString(word.Substring(0, i), f1, 4000, fmt).Width;
+                if (la > 0)
+                    using (var gb = new System.Drawing.Drawing2D.LinearGradientBrush(box, Color.FromArgb(A255(la), 255, 255, 255), Color.FromArgb(A255(la), 196, 160, 255), 0f))
+                        g.DrawString(ch, f1, gb, px, baseY - asc1 + (1 - la) * 18 * k, fmt);
+                px += cw;
+            }
+            float sa = P(t, 1.3f, 1.6f);
+            if (sa > 0) using (var sb = new SolidBrush(Color.FromArgb(A255(sa), 150, 132, 190))) g.DrawString("Studio", f2, sb, x + a.Width + gap, baseY - asc2, fmt);
         }
         var mid = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(190, 170, 228)))
+        float ta = P(t, 1.4f, 1.7f);
+        using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(A255(ta), 190, 170, 228)))
             g.DrawString("小  肥  猴", f, b, cx, cy + 82 * k, mid);
         if (long_) {
             var top = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near };
@@ -253,7 +343,7 @@ sealed class Splash : Control {
             using (var f = F("Microsoft YaHei UI", 13 * k, FontStyle.Regular)) using (var b = new SolidBrush(error ? Color.FromArgb(255, 190, 170) : Color.FromArgb(200, 188, 228)))
                 g.DrawString(note, f, b, new RectangleF(cx - w / 2, cy + 118 * k, w, Math.Max(20, H - (cy + 118 * k) - 24)), top);
         } else {
-            using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(150, 135, 185)))
+            using (var f = F("Microsoft YaHei UI", 12 * k, FontStyle.Regular)) using (var b = new SolidBrush(Color.FromArgb(A255(ta), 150, 135, 185)))
                 g.DrawString(note, f, b, cx, H - 58 * k, mid);
         }
         var right = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center };
