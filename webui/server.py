@@ -1927,6 +1927,25 @@ def scan_models():
 EXTRA_DIRS = {"latent_upscalers": ("latent_upscale_models",), "controlnets": ("model_patches",), "dials": ("dials", "loras/dials")}
 
 
+LATENT_UPS_KEYS = ("conv_in.weight", "conv_in.bias", "in_blocks.0.emb_layers.1.weight", "in_blocks.1.dwconv.weight",
+                   "conv_out.weight", "conv_out.bias", "embed.0.weight", "embed.0.bias", "embed.2.weight", "embed.2.bias",
+                   "norm_out.weight", "norm_out.bias")      # tela latent_upscaler.cpp 里 probe() 要求的权重
+_LUPS_OK = {}
+
+
+def latent_upscaler_ok(p):
+    """这个文件是不是 tela 能用的 H3 latent 放大模型：只读文件头，按大小和修改时间缓存。"""
+    try:
+        st = p.stat()
+    except OSError:
+        return False
+    k = (str(p), st.st_size, st.st_mtime)
+    if k not in _LUPS_OK:
+        h = st_header(p)
+        _LUPS_OK[k] = bool(h) and all(x in h for x in LATENT_UPS_KEYS)
+    return _LUPS_OK[k]
+
+
 def scan_extras(m=None):
     """0.5.20 的新模型：latent 放大模型、ControlNet、dial，以及像素超分（RelayVSR / SeedVR2）有没有对应的文件。"""
     m = m or models_dir()
@@ -1941,6 +1960,8 @@ def scan_extras(m=None):
                 low = p.name.lower()
                 if key == "latent_upscalers" and not ("h3" in low or "minimax" in low):
                     continue                     # LTX 之类别家的放大模型 tela 用不了
+                if key == "latent_upscalers" and not latent_upscaler_ok(p):
+                    continue                     # 名字像、但不是 tela 认的格式（缺必需的权重），选了也会报错
                 if key == "controlnets" and not ("h3" in low or "minimax" in low):
                     continue
                 items.append({"file": f"{d}/{p.relative_to(base).as_posix()}", "name": p.stem, "mb": round(p.stat().st_size / 2**20)})
@@ -2047,6 +2068,41 @@ def trim_memory():
 
 
 GPUS = []     # 所有显卡：[{index, name, mem_total}]
+
+
+def vram_reserve_gb(total_mb):
+    """「自动」时给桌面和别的程序留多少显存：24 GB 以下的卡留 1~2 GB（8 GB 及以下留 1，其余留 1.5），24 GB 及以上留 2 GB。
+    nvidia-smi 报的总量比标称略少（24 GB 卡报 23.99），所以按四舍五入后的标称大小分档。"""
+    nominal = round(total_mb / 1024)
+    return 2.0 if nominal >= 24 else 1.0 if nominal <= 8 else 1.5
+
+
+def auto_vram_budget():
+    """设置里显存上限选「自动」时实际给 tela 的上限：显卡显存减去保留量，按 256 MB 取整。读不到显卡就交给 tela。
+    原因：不给上限时 tela 按 Windows 报的空闲显存几乎用满，桌面、浏览器、工作台窗口本身也要显存，
+    一满 Windows 就悄悄把一部分挪到内存里（共享 GPU 内存），生成会慢几十倍，看着像卡住。"""
+    g = next((x for x in GPUS if x["index"] == gpu_index()), GPUS[0] if GPUS else None)
+    mb = (g or {}).get("mem_total", 0)
+    if not mb:
+        return ""
+    return f"{max(3072, int(mb - vram_reserve_gb(mb) * 1024) // 256 * 256)}mb"
+
+
+def vram_flag():
+    """设置里的显存上限 → 传给 tela 的 --vram-budget 值；空 = 不传（不限制）。
+    设置值：auto（自动，留余量）/ unlimited（不限制）/ 9gb、9.5gb 这样的 GB 数（老版本也可能存 4500mb）。"""
+    v = str(SETTINGS.get("vram_budget") or "auto").strip().lower()
+    if v == "auto":
+        return auto_vram_budget()
+    if v == "unlimited":
+        return ""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(gb|mb)", v)
+    if not m:
+        return auto_vram_budget()
+    x = float(m.group(1))
+    if m.group(2) == "mb":
+        return f"{int(x)}mb"
+    return f"{int(x)}gb" if x == int(x) else f"{int(x * 1024)}mb"
 
 
 def gpu_index():
@@ -2214,8 +2270,13 @@ class TelaServe:
             cmd += ["--spark", self.spark, "--preview", "off"]
             if tela_caps().get("reblock") and SETTINGS.get("spark_reuse") in ("on", "off"):
                 cmd += ["--spark-reblock-reuse", SETTINGS["spark_reuse"]]
-            if SETTINGS.get("vram_budget", "auto") != "auto":
-                cmd += ["--vram-budget", SETTINGS["vram_budget"]]
+            vb = vram_flag()
+            if vb:
+                cmd += ["--vram-budget", vb]
+                if str(SETTINGS.get("vram_budget") or "auto") == "auto":
+                    log(f"显存上限选的自动：这块卡按 {vb} 给 tela，留出余量给桌面和别的程序，免得显存挤满后变得很慢")
+            else:
+                log("显存上限选的不限制：tela 会用满显存，桌面和别的程序抢显存时可能慢几十倍")
             if SETTINGS.get("preload_codecs", "auto") in ("on", "off"):
                 cmd += ["--preload-codecs", SETTINGS["preload_codecs"]]
             if not tela_caps().get("v1"):
@@ -3654,7 +3715,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
-                                   "own_models": os.environ.get("TELA_STUDIO_MODELS") or str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
+                                   "own_models": os.environ.get("TELA_STUDIO_MODELS") or str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "auto_vram": auto_vram_budget(), "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
                                    "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", ""), "cloud": CLOUD})
         if path == "/api/refmods":
@@ -4288,6 +4349,16 @@ class Handler(BaseHTTPRequestHandler):
             if d and not Path(d).is_file():
                 return self.send_json({"ok": False, "error": f"找不到这个文件：{d}"})
             SETTINGS["depth_model"] = d
+        if "vram_budget" in body and body["vram_budget"] is not None:
+            vb = str(body["vram_budget"]).strip().lower()
+            if not (vb in ("auto", "unlimited") or re.fullmatch(r"\d+(\.\d+)?(gb|mb)", vb)):
+                return self.send_json({"ok": False, "error": f"显存上限的值不对：{body['vram_budget']}（可以是 auto、unlimited 或 9.5gb 这样的数）"})
+            body["vram_budget"] = vb
+        if "gpu_limit" in body and body["gpu_limit"] is not None:
+            gl = str(body["gpu_limit"]).strip().lower().rstrip("%")
+            if not (gl == "off" or (gl.isdigit() and 10 <= int(gl) <= 100)):
+                return self.send_json({"ok": False, "error": f"GPU 占用上限的值不对：{body['gpu_limit']}（10~100 或 off）"})
+            body["gpu_limit"] = "off" if gl in ("off", "100") else gl
         for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
