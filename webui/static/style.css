@@ -1406,6 +1406,11 @@ html.theme-dark select.inp option { background:#1c1929; color:#f1edfa; }
 html:not(.theme-dark) .wtpl b { color:#c46a00; }
 /* 分窗口生成的分段进度 */
 .run-win { margin-left:6px; font-size:11px; color:var(--muted); font-weight:600; }
+.run-note { display:flex; align-items:flex-start; gap:8px; margin:10px 0 0; padding:8px 10px; border-radius:10px; font-size:12px; line-height:1.55; color:var(--text-2); background:color-mix(in srgb, var(--warn) 12%, transparent); }
+.run-note .i { flex:none; margin-top:2px; color:var(--warn); }
+.run-note b { color:var(--text); margin-right:6px; }
+.run-note.calib { background:color-mix(in srgb, var(--accent) 12%, transparent); }
+.run-note.calib .i { color:var(--accent); }
 
 /* 设置：AI 控制（MCP） */
 .mcp-cfg { margin:8px 0; padding:10px 12px; border-radius:10px; background:rgba(0,0,0,.28); border:1px solid var(--line); font:12px/1.5 ui-monospace, Consolas, monospace; white-space:pre-wrap; word-break:break-all; color:var(--text); }

@@ -2285,7 +2285,7 @@ function renderStatus() {
     if (est && cur.render_elapsed) {
       const f = cur.render_elapsed / est.total;
       // 历史里没记采样耗时（smp≈0）时不按时间猜阶段，不然刚编码完就会跳到「解码」
-      if (!WN && est.smp > 0.15) {
+      if (!WN && est.smp > 0.15 && cur.tela_pct == null) {
         if (stage === '编码' && f > est.enc + 0.02) stage = '采样';
         if (stage === '采样' && f > est.enc + est.smp + 0.02) stage = '解码';
       }
@@ -2297,6 +2297,10 @@ function renderStatus() {
     } else if (cur.stage === '加载模型') eta = '第一次加载约 25 秒';
     else if (cur.stage === '截取视频') eta = '用 ffmpeg 截取片段';
     else if (cur.stage === '人脸白模') eta = '逐帧找脸、算深度';
+    else if (cur.tela_pct != null) {           // 第一次跑这种设置：没有预估时间，用 tela 自己报的进度
+      pct = clamp(cur.tela_pct, 2, 98);
+      eta = stage === '采样' ? `采样 ${Math.round(clamp((cur.tela_pct - 18) / 67, 0, 1) * 100)}%` : '第一次跑这种设置，暂无预估';
+    }
     else eta = '第一次跑这种设置，暂无预估';
     if (WN && (cur.stage === '采样' || cur.stage === '编码')) stage = '采样';      // context_window 一出来就是在采样了
     const idx = STEPS.indexOf(stage);
@@ -2315,7 +2319,10 @@ function renderStatus() {
     run.innerHTML = `<div class="run-top"><span class="tt">${esc(TABS[cur.tab].short)}${cur.chain ? `<b class="run-ch">${chOf(cur)}</b>` : ''}<span>${cur.frames ? cur.frames + ' 帧' : ''}${cur.size ? ' · ' + cur.size : ''}</span></span><span class="grow"></span>
       <span class="eta">${eta}</span><span class="time num">${mmss(cur.elapsed)}</span><button class="xbtn" id="runX" title="只取消正在跑的这一条，排队的继续">取消</button>${(STATUS.queue || []).length ? `<button class="xbtn all" id="runXA" title="正在跑的取消，排队的全部撤掉">全部停止 · ${(STATUS.queue || []).length + 1}</button>` : ''}</div>
       <div class="run-bar ${fills != null ? '' : pct == null ? 'indet' : ''}"><i style="width:${fills != null ? Math.max(2, fills * 100) : pct || 30}%"></i></div>
-      <div class="run-steps">${stage === '截取视频' || stage === '人脸白模' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '采样' && WN && WN.phase ? `<small class="run-win">${WN.phase === 'joint' ? `${WN.n} 个窗口一起算 · 第 ${WN.s}/${WN.steps} 步` : `窗口 ${WN.w}/${WN.n} · 第 ${WN.s}/${WN.steps} 步`}</small>` : ''}</span>`).join('<em></em>')}</div>`;
+      <div class="run-steps">${stage === '截取视频' || stage === '人脸白模' ? `<span class="on">${stage}</span><em></em>` : ''}${STEPS.map((x, i) => `<span class="${i === idx ? 'on' : i < idx ? 'done' : ''}">${i < idx ? ic('check', 's') : ''}${x}${x === '编码' && i === idx && cur.enc_sub ? `<small class="run-win">${esc(cur.enc_sub)}</small>` : ''}${x === '采样' && WN && WN.phase ? `<small class="run-win">${WN.phase === 'joint' ? `${WN.n} 个窗口一起算 · 第 ${WN.s}/${WN.steps} 步` : `窗口 ${WN.w}/${WN.n} · 第 ${WN.s}/${WN.steps} 步`}</small>` : ''}</span>`).join('<em></em>')}</div>`;
+    const notes = [cur.calib ? `<p class="run-note calib">${ic('clock', 's')}<span><b>首次校准中</b>第一次用这个模型或量化方式，tela 要先校准一遍，可能要几分钟到十几分钟。做完会存进缓存，以后不用再等；别清缓存，也别中途取消</span></p>` : '',
+      cur.slow ? `<p class="run-note">${ic('alert', 's')}<span>${esc(cur.slow)}。把缓存位置（设置里）放到固态硬盘、关掉别的占内存的程序会好些</span></p>` : ''].join('');
+    if (notes) run.insertAdjacentHTML('beforeend', notes);
     $('#runX').onclick = () => cancelJob(cur.id);
     if ($('#runXA')) $('#runXA').onclick = () => cancelAll();
   } else run.classList.add('hidden');
