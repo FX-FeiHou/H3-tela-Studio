@@ -500,6 +500,31 @@ function save() { clearTimeout(_sv); _sv = setTimeout(() => { localStorage.setIt
 const S = () => ST[tab];
 
 // ================================================================== 提示
+// 预设要的 LoRA 不在模型目录里：弹窗写清缺哪个文件、放哪里、去哪里下
+function loraMissErr(pr, want) {
+  const e = new Error(`「${pr.name}」要用的 LoRA 不在模型目录里：${baseName(want)}`);
+  const links = ((CFG.lora_links || {})[baseName(want)]) || true;
+  e.box = ['缺少加速 LoRA', `「${pr.name}」要用 ${baseName(want)}，模型目录的 loras 文件夹里没有。`,
+    `下载后放进模型目录的 loras 文件夹（子文件夹也行）：${CFG.models_dir || 'models'}。放好后直接点「生成」。不想下载的话，在「更多设置 → 采样」里换成「tela 默认」或「标准 25 步」，用不到这个文件。`, links];
+  return e;
+}
+const jobErr = (e, ms = 2800) => e && e.box ? modelBox(...e.box) : toast((e && e.message) || String(e), 'err', ms);
+// 默认预设（用户没自己选过）要的 LoRA 不在：先退回「tela 默认」，提示一句；文件放进来以后自动换回去
+function presetFallback() {
+  const back = [];
+  for (const t of TAB_IDS) {
+    const s = ST[t], T = TABS[t]; if (!s || !T || !T.presets) continue;
+    const def = T.presets[0], miss = presetLoras(t).some(l => !l.file);
+    if (!s.presetUser && s.preset === def.id && (def.loras || []).length && miss && T.presets.some(p => p.id === 'default')) {
+      s.preset = 'default'; s.steps = ''; s.presetAuto = true; back.push(T.short || T.name);
+    } else if (s.presetAuto && s.preset === 'default') {
+      const was = s.preset; s.preset = def.id;
+      if (presetLoras(t).some(l => !l.file)) s.preset = was; else { s.presetAuto = false; s.steps = ''; }
+    }
+  }
+  if (back.length) { save(); toast(`模型目录里没有加速 LoRA，${back.join('、')}的采样预设先用「tela 默认」。放进 loras 文件夹后会自动换回加速预设`, 'info', 7000); }
+}
+
 function toast(msg, type = 'ok', ms = 2800) {
   const el = document.createElement('div');
   el.className = 'toast ' + type;
@@ -731,7 +756,7 @@ async function runShots() {
       j.chain = { id: cid, index: k, total: segs.length, n: k + 1, merge: true, last: k === segs.length - 1, shots: true, keep: +(z - a).toFixed(3) };
       jobs.push(j);
     });
-  } catch (e) { v.trim = keep; return toast(e.message, 'err', 5000); }
+  } catch (e) { v.trim = keep; return jobErr(e, 5000); }
   v.trim = keep;
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。换一个带 pruned 的。`, 'err', 7000);
@@ -1334,6 +1359,17 @@ function vramRow(r, s) {
     <div class="set-danger" id="s_vramW" ${pos > VR.n ? '' : 'hidden'}>${ic('alert')}<div><b>已关掉显存上限</b>tela 会把显存用到满。桌面、浏览器和这个窗口也要显存，一旦挤满，Windows 会悄悄把显存挪到内存里，生成慢几十倍甚至像卡死。只有显卡专门给 tela 用、不接显示器时才建议这样设，否则拉回「自动」。</div></div>`;
 }
 function vramPick() { const el = $('#s_vram'); return el && VR ? vramVal(+el.value) : undefined; }
+// 设置里的「加速 LoRA」：预设自带的两个 turbo LoRA 找到没有，缺的可以点开看去哪里下
+function loraRow() {
+  const L = Object.keys(CFG.lora_links || {}); if (!L.length) return '';
+  const use = n => n.includes('ref2v') ? '人物替换 / 多图参考的「加速 LoRA」预设' : '首尾帧和文生视频的「Turbo 8 步」预设';
+  return `<div class="set-col"><b>加速 LoRA</b><span>默认采样预设要用的两个文件，放进模型目录的 loras 文件夹（子文件夹也行）。缺了也能生成：会先用「tela 默认」预设，慢一些</span>
+    <div class="lora-need">${L.map(n => { const ok = !!loraByName(n); return `<div class="ln ${ok ? 'ok' : 'miss'}">${ic(ok ? 'check' : 'alert', 's')}<span><b>${esc(n)}</b><small>${use(n)} · ${ok ? '已找到' : '没找到'}</small></span>${ok ? '' : `<button class="gbtn" data-lora-dl="${esc(n)}">${ic('download', 's')}下载</button>`}</div>`; }).join('')}</div></div>`;
+}
+function bindLoraRow() {
+  document.querySelectorAll('[data-lora-dl]').forEach(b => b.onclick = () => { const n = b.dataset.loraDl;
+    modelBox('下载加速 LoRA', `${n}`, `下载后放进模型目录的 loras 文件夹：${CFG.models_dir || 'models'}。放好后直接点「生成」，会自动重新扫描。`, (CFG.lora_links || {})[n] || true); });
+}
 function bindVramRow(r, saveNow) {
   const el = $('#s_vram'); if (!el) return;
   rangeFill(el);
@@ -1529,7 +1565,7 @@ function bindInspector() {
     if (b.id === 'lupPick') return pickLup(b);
     if (d.lpick !== undefined) return pickLora(b, +d.lpick);
     if (d.ppick !== undefined) return pickLora(b, null, +d.ppick);
-    if (d.preset) { if (d.preset !== s.preset) s.steps = ''; s.preset = d.preset; }   // 换预设：步数回到这个预设自己的
+    if (d.preset) { if (d.preset !== s.preset) s.steps = ''; s.preset = d.preset; s.presetUser = true; s.presetAuto = false; }   // 换预设：步数回到这个预设自己的
     else if (d.lmode !== undefined) { const L = s.loras[+d.lmode], o = Object.keys(LMODE); L.mode = o[(o.indexOf(L.mode || '') + 1) % o.length]; }
     else if (d.ldel !== undefined) s.loras.splice(+d.ldel, 1);
     else if (d.pstrReset !== undefined) delete (s.plstr || {})[presetOf().id + ':' + d.pstrReset];
@@ -1669,7 +1705,7 @@ function popover(anchor, { items, value, onPick, placeholder, note, more }) {
 function _popOut(e) { if (!e.target.closest('#pop')) closePop(); }
 function closePop() { $('#pop')?.remove(); document.removeEventListener('pointerdown', _popOut, true); }
 async function refreshModels(quiet) {
-  try { const c = await api('/api/config'); if (c && c.checkpoints) CFG = c; } catch (e) { if (!quiet) toast('读取模型列表失败', 'err'); return false; }
+  try { const c = await api('/api/config'); if (c && c.checkpoints) { CFG = c; presetFallback(); } } catch (e) { if (!quiet) toast('读取模型列表失败', 'err'); return false; }
   if (!quiet) { renderInspector(); renderComposerBar(); toast(`模型列表已刷新 · ${CFG.checkpoints.length} 个主模型，${CFG.loras.length} 个 LoRA`); }
   return true;
 }
@@ -2253,7 +2289,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   }
   const prof = profileOf();
   if (!prof.checkpoint) throw new Error('没有找到主模型，检查设置里的模型目录');
-  for (const l of presetLoras()) if (!l.file) throw new Error(`「${pr.name}」要用的 LoRA 不在模型目录里：${baseName(l.want)}。放进 models/loras，或在下面的 LoRA 里点它另选一个文件`);
+  for (const l of presetLoras()) if (!l.file) throw loraMissErr(pr, l.want);
   const req = { prompt: o ? o.prompt : s.prompt.trim() };
   const nVids = tab === 'ref' ? Math.min((s.assets.vids || []).length, slotMax(T.slots.find(x => x.key === 'vids') || {})) : 0;
   if (nVids && !guideOf() && !o) throw new Error('附加参考视频要和中间的参考视频一起用：先放一段参考视频');
@@ -2337,7 +2373,11 @@ async function submit() {
   if (MDM && tab === 'ref') return runShotMd();
   armSound();
   let jobs;
-  try { jobs = buildJobs(); } catch (e) { return toast(e.message, 'err'); }
+  try { jobs = buildJobs(); } catch (e) {
+    if (!e.box || !(await refreshModels(true))) return jobErr(e);          // 缺 LoRA：先重新扫一遍模型目录，刚放进去的也认得到
+    renderInspector();
+    try { jobs = buildJobs(); } catch (e2) { return jobErr(e2); }
+  }
   if (!(await askWinSplit(jobs, () => ''))) return;
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。tela 只能加载剪枝版，点下面的模型按钮换一个带 pruned 的。`, 'err', 7000);
@@ -3077,6 +3117,7 @@ async function openSettings() {
     <div class="set-pane" data-pane="gen" ${ptab === 'gen' ? '' : 'hidden'}>
     <div class="set-col"><b>模型目录</b><span>留空 = 用本程序文件夹里的 models（把模型包解压到那里，结构和 ComfyUI 的 models 一样：diffusion_models、loras、text_encoders、vae…）。也可以填别处的 models 文件夹，比如 ComfyUI 的；文本编码器和 VAE 名字不一样（比如 uncensored 版）会自动认</span><input class="inp" id="s_models" value="${esc(s.models_dir)}" placeholder="${esc(r.own_models || '')}">
       <span class="set-warn" id="s_mwarn" ${modelsNote(r) ? '' : 'hidden'}>${esc(modelsNote(r))}</span></div>
+    ${loraRow()}
     <div class="set-col"><b>tela 程序</b><span>留空 = 用自带的 bin\\tela.exe</span><input class="inp" id="s_exe" value="${esc(s.tela_exe)}" placeholder="${esc(r.own_tela || '')}"></div>
     <div class="set-row"><div class="t"><b>成片码率</b><span>H.264 的 CRF，数字越小画质越好、文件越大。0 是无损，文件很大，有些播放器和剪辑软件打不开</span></div>
       <div class="ctl"><div class="seg" id="s_crf">${[[0, '无损'], [8, '8'], [12, '12'], [16, '16'], [20, '20']].map(([v, n]) => `<button data-v="${v}" class="${+(s.crf ?? 12) === v ? 'on' : ''}">${n}</button>`).join('')}</div></div></div>
@@ -3155,7 +3196,7 @@ async function openSettings() {
       if (!x || x.ok === false) throw new Error((x && x.error) || '保存失败');
       SETTINGS = x.settings;
       if (SETTINGS.models_dir !== lastDir) {
-        lastDir = SETTINGS.models_dir; CFG = await api('/api/config'); renderInspector(); renderComposerBar();
+        lastDir = SETTINGS.models_dir; CFG = await api('/api/config'); presetFallback(); renderInspector(); renderComposerBar();
         const w = $('#s_mwarn'); if (w) { const n = modelsNote(await api('/api/settings')); w.textContent = n; w.hidden = !n; }
       }
       if ((SETTINGS.cache_dir || '') !== lastCache) { lastCache = SETTINGS.cache_dir || ''; cacheSum(); }
@@ -3189,7 +3230,7 @@ async function openSettings() {
     if (b.dataset.miss) { e.stopImmediatePropagation(); modelBox('缺少这个精度的视频 VAE', `模型目录的 vae 文件夹里没有 ${b.dataset.v} 版的视频 VAE${b.dataset.v === 'fp16' ? '（' + r.vae.fp16_file + '）' : ''}，或者文件不对。`, `下载后放到 ${r.vae.dir}`); }
     else if (b.dataset.nogpu) { e.stopImmediatePropagation(); modelBox('这块显卡不支持 int4 解码', 'tela 的 int4 解码只支持 RTX 40 系及更早的显卡，RTX 50 系上选了会启动失败。', '用默认或 int8 即可。', false); }
   }, true));
-  bindVramRow(r, saveNow);
+  bindVramRow(r, saveNow); bindLoraRow();
   bindZoomRow(saveNow);
   bindGpulRow(saveNow);
   if ($('#s_gpu')) $('#s_gpu').onchange = () => saveNow();
@@ -3291,8 +3332,9 @@ async function init() {
   $('#bLib2').innerHTML = ic('layers', 's') + '素材库'; $('#bOut').innerHTML = ic('folder', 's') + '输出'; $('#bReset').innerHTML = ic('redo', 's') + '重置';
   $('#dwClose').innerHTML = ic('x');
   renderTabs();
-  try { [CFG, SETTINGS] = await Promise.all([api('/api/config'), api('/api/settings').then(r => { APP_VER = vs(r.version || ''); CLOUD = !!r.cloud; document.documentElement.classList.toggle('cloud', CLOUD); return r.settings; })]); } catch (e) { toast('读取模型列表失败', 'err'); }
+  try { [CFG, SETTINGS] = await Promise.all([api('/api/config').then(c => { if (c && c.model_links) window._modelLinks = c.model_links; return c; }), api('/api/settings').then(r => { APP_VER = vs(r.version || ''); CLOUD = !!r.cloud; document.documentElement.classList.toggle('cloud', CLOUD); return r.settings; })]); } catch (e) { toast('读取模型列表失败', 'err'); }
   sendUiZoom();
+  if (CFG && CFG.checkpoints) presetFallback();
   bindAssets(); bindComposer(); bindInspector(); bindDock();
   $('#bLib').onclick = () => openLib(); $('#bLib2').onclick = () => openLib();
   $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings;
@@ -3314,11 +3356,69 @@ async function init() {
   setTimeout(skBoot, 3000);
   poll(); setInterval(poll, 1000);
   renderVer();
+  setTimeout(annBoot, 1200);
+}
+
+// ================================================================== 公告弹窗：样子照画布客户端（顶部视频 / 图片贴边，下面标题、正文、按钮，一次一条翻页）
+// 内容是 tela 自己的公告清单（server.py 的 ANNOUNCE_URL），和画布的分开。每次启动都弹，勾「今天不再显示」当天不弹；右上角 × 随时能关
+let ANN = [];
+const annToday = () => new Date().toLocaleDateString('sv');
+function annBody(t) {
+  return String(t || '').trim().split(/\n\s*\n/).map(p => '<p>' + esc(p).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/\n/g, '<br>') + '</p>').join('');
+}
+function annDot() { const a = $('.avatar'); if (!a) return; const seen = new Set(JSON.parse(localStorage.getItem('h3tela_ann_seen') || '[]')); a.classList.toggle('ann-unread', ANN.some(x => !seen.has(x.id))); }
+async function annBoot() {
+  try { ANN = (await api('/api/announce')).items || []; } catch (e) { ANN = []; }
+  const av = $('.avatar');
+  if (av && !av.dataset.ann) { av.dataset.ann = 1; av.style.cursor = 'pointer'; av.addEventListener('click', () => annOpen(false)); }
+  annDot();
+  if (ANN.length && localStorage.getItem('h3tela_ann_skip') !== annToday()) annOpen(true);
+}
+async function annOpen(auto) {
+  if (!auto) { try { ANN = (await api('/api/announce')).items || []; } catch (e) { } }
+  if (!ANN.length) return toast('现在没有公告', 'info');
+  $('.ann')?.remove();
+  let i = 0;
+  const el = document.createElement('div'); el.className = 'ann';
+  el.innerHTML = `<div class="ann-box" role="dialog" aria-modal="true"><button class="ann-x" aria-label="关闭" title="关闭">${ic('x')}</button><div class="ann-page"></div>
+    <div class="ann-foot">${auto ? '<label class="ann-skip"><input type="checkbox">今天不再显示</label>' : ''}<span class="grow"></span><span class="ann-n num"></span>
+      <button class="gbtn ann-prev">上一个</button><button class="gbtn ask-ok ann-next">下一个</button></div></div>`;
+  const seen = new Set(JSON.parse(localStorage.getItem('h3tela_ann_seen') || '[]'));
+  const close = () => {
+    if ($('.ann-skip input', el)?.checked) localStorage.setItem('h3tela_ann_skip', annToday());
+    el.remove(); removeEventListener('keydown', key, true); annDot();
+  };
+  const key = e => { if (e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); close(); } };
+  const draw = () => {
+    const a = ANN[i], last = i === ANN.length - 1, vid = /\.(mp4|webm)(\?|$)/i.test(a.media || '');
+    seen.add(a.id); localStorage.setItem('h3tela_ann_seen', JSON.stringify([...seen].slice(-200)));
+    $('.ann-page', el).innerHTML = (a.media ? `<div class="ann-media">${vid ? `<video src="${esc(a.media)}" ${a.poster ? `poster="${esc(a.poster)}"` : ''} autoplay muted loop playsinline controls disablepictureinpicture></video>` : `<img src="${esc(a.media)}" alt="">`}</div>` : '')
+      + `<div class="ann-text"><h3>${a.new ? '<span class="ann-new">NEW</span>' : ''}${esc(a.title)}</h3>${a.body ? `<div class="ann-body">${annBody(a.body)}</div>` : ''}
+        ${a.buttons.length ? `<div class="ann-btns">${a.buttons.map((b, k) => `<button class="gbtn ${k ? '' : 'ask-ok'}" data-u="${esc(b.url)}">${esc(b.text)}</button>`).join('')}</div>` : ''}</div>`;
+    $('.ann-box', el).classList.toggle('no-media', !a.media);
+    $('.ann-n', el).textContent = ANN.length > 1 ? `${i + 1} / ${ANN.length}` : '';
+    $('.ann-prev', el).hidden = i === 0;
+    $('.ann-next', el).textContent = last ? '知道了' : '下一个';
+  };
+  el.onclick = async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (b.dataset.u) {
+      const u = b.dataset.u, x = await api('/api/open_url', { url: u }).catch(() => null);
+      if (!x || !x.ok) { if (WV) window.open(u, '_blank'); else window.open(u, '_blank', 'noopener'); }
+      return;
+    }
+    if (b.classList.contains('ann-prev')) { i = Math.max(0, i - 1); draw(); }
+    else if (b.classList.contains('ann-next')) { if (i < ANN.length - 1) { i++; draw(); } else close(); }
+    else if (b.classList.contains('ann-x')) close();
+  };
+  addEventListener('keydown', key, true);
+  document.body.appendChild(el);
+  draw();
 }
 
 // 左上角头像下面的小版本号
 let APP_VER = '';
-function renderVer() { const el = $('#appVer'); if (!el || !APP_VER) return; el.textContent = 'v' + APP_VER; el.parentNode.title = `小肥猴 H3-tela Studio v${APP_VER}`; }
+function renderVer() { const el = $('#appVer'); if (!el || !APP_VER) return; el.textContent = 'v' + APP_VER; el.parentNode.title = `小肥猴 H3-tela Studio v${APP_VER} · 点开看公告`; }
 init();
 
 
@@ -3636,7 +3736,7 @@ async function runShotMd() {
   const empty = rows.find(p => !p.b.pass && !p.b.prompt.trim()); if (empty) return toast(`分镜 ${empty.b.n} 的提示词是空的`, 'err');
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。换一个带 pruned 的。`, 'err', 7000);
-  try { jobs.push(...mdJobs(rows, cid)); } catch (e) { return toast(e.message, 'err', 5000); }
+  try { jobs.push(...mdJobs(rows, cid)); } catch (e) { return jobErr(e, 5000); }
   if (!(await askWinSplit(jobs, j => `分镜 ${j.chain.n} `))) return;
   armSound();
   if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -3695,7 +3795,7 @@ async function previewBlur() {
 
 // 模型有问题时的弹窗：说明 + 去哪里下（用系统浏览器打开）
 function modelBox(title, why, how, links = true) {
-  const L = links ? (window._modelLinks || []) : [];
+  const L = Array.isArray(links) ? links : links ? (window._modelLinks || []) : [];
   const el = document.createElement('div'); el.className = 'ask';
   el.innerHTML = `<div class="ask-box mini" role="dialog" aria-modal="true"><h3>${esc(title)}</h3><p>${esc(why)}</p>${how ? `<p>${esc(how)}</p>` : ''}
     ${L.length ? `<div class="mlinks"><span>下载地址</span>${L.map(([n, u]) => `<button class="mlink" data-u="${esc(u)}" title="${esc(u)}">${ic('download', 's')}${esc(n)}</button>`).join('')}</div>` : ''}

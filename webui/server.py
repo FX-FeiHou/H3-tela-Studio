@@ -120,6 +120,79 @@ save_json(SETTINGS_FILE, SETTINGS)
 _TELA_PORT = [int(SETTINGS.get("tela_port") or 8765)]   # 这次 tela 实际监听的端口（设置的端口被占时会换）
 
 
+# —— 公告弹窗：tela 自己的公告清单（放在 R2），和画布客户端的「弹窗公告」分开发。
+# 清单格式：{"items": [{"id", "title", "body", "media"(图片或 mp4), "poster", "new", "buttons": [{"text", "url"}],
+#                     "start"/"end"(YYYY-MM-DD，可省), "min_version"/"max_version"(可省)}]}
+# 拉清单只是一次普通的 GET，不带任何用户信息。拉不到就用上次存下的；超过 10 分钟再拉一次。
+ANNOUNCE_URL = os.environ.get("TELA_ANNOUNCE_URL") or "https://dl.fei-hou.net/h3-tela-studio-updates/announce/announce.json"
+ANNOUNCE_FILE = DATA / "announce_cache.json"
+ANNOUNCE = {"t": 0.0, "items": None, "lock": threading.Lock()}
+
+
+def _ann_url(u):
+    u = str(u or "").strip()
+    if u.startswith("https://") or u.startswith("http://127.0.0.1") or u.startswith("http://localhost"):
+        return u[:1000]
+    return ""
+
+
+def _ann_ver(v):
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except ValueError:
+        return None
+
+
+def _ann_clean(raw):
+    out = []
+    for it in (raw or {}).get("items") or []:
+        if not isinstance(it, dict) or not str(it.get("id") or "").strip():
+            continue
+        btns = []
+        for b in it.get("buttons") or []:
+            if isinstance(b, dict) and _ann_url(b.get("url")) and str(b.get("text") or "").strip():
+                btns.append({"text": str(b["text"]).strip()[:24], "url": _ann_url(b["url"])})
+        out.append({"id": str(it["id"]).strip()[:80], "title": str(it.get("title") or "")[:120], "body": str(it.get("body") or "")[:4000],
+                    "media": _ann_url(it.get("media")), "poster": _ann_url(it.get("poster")), "new": bool(it.get("new")),
+                    "buttons": btns[:3], "start": str(it.get("start") or "")[:10], "end": str(it.get("end") or "")[:10],
+                    "min_version": str(it.get("min_version") or ""), "max_version": str(it.get("max_version") or "")})
+    return out[:20]
+
+
+def announcements():
+    with ANNOUNCE["lock"]:
+        if ANNOUNCE["items"] is None:
+            ANNOUNCE["items"] = (load_json(ANNOUNCE_FILE, {}) or {}).get("items") or []
+        if time.time() - ANNOUNCE["t"] > 600:
+            ANNOUNCE["t"] = time.time()
+            try:
+                req = urllib.request.Request(ANNOUNCE_URL, headers={"User-Agent": "FeiHou-H3-tela-Studio/1.0", "Cache-Control": "no-cache"})
+                with urllib.request.urlopen(req, timeout=6) as r:
+                    items = _ann_clean(json.loads(r.read(1 << 20).decode("utf-8-sig")))
+                ANNOUNCE["items"] = items
+                try:
+                    DATA.mkdir(parents=True, exist_ok=True)
+                    save_json(ANNOUNCE_FILE, {"items": items})
+                except OSError:
+                    pass
+            except urllib.error.HTTPError as e:
+                if e.code == 404:                       # 清单撤掉了 = 没有公告
+                    ANNOUNCE["items"] = []
+            except Exception:
+                pass
+        items = list(ANNOUNCE["items"])
+    today, ver = time.strftime("%Y-%m-%d"), _ann_ver(app_version())
+    keep = []
+    for it in items:
+        if (it.get("start") and today < it["start"]) or (it.get("end") and today > it["end"]):
+            continue
+        lo, hi = _ann_ver(it.get("min_version")), _ann_ver(it.get("max_version"))
+        if ver and ((lo and ver < lo) or (hi and ver > hi)):
+            continue
+        keep.append(it)
+    return keep
+
+
 def taeh3_file():
     """采样预览的清晰版要 TAEH3 小解码模型（tela 在模型目录的 vae_approx/、vae/ 里找）。返回找到的文件名，没有返回空。"""
     for sub in ("vae_approx", "vae"):
@@ -257,6 +330,11 @@ MODEL_LINKS = [["小肥猴网盘（夸克）", "https://pan.quark.cn/s/73cc0f024
                ["魔搭 ModelScope · Comfy-Org/MiniMax-H3", "https://www.modelscope.cn/models/Comfy-Org/MiniMax-H3"],
                ["Hugging Face · Comfy-Org/MiniMax-H3", "https://huggingface.co/Comfy-Org/MiniMax-H3"],
                ["Hugging Face · Depth-Anything-V2-Large（人脸白模用）", "https://huggingface.co/depth-anything/Depth-Anything-V2-Large"]]
+# 预设自带的加速 LoRA 去哪里下（文件名 → 地址）。国内打不开 huggingface 时用 hf-mirror
+LORA_LINKS = {n: [["Hugging Face · lightx2v/MiniMax-H3-Turbo", "https://huggingface.co/lightx2v/MiniMax-H3-Turbo/blob/main/" + n],
+                  ["hf-mirror（国内镜像）· lightx2v/MiniMax-H3-Turbo", "https://hf-mirror.com/lightx2v/MiniMax-H3-Turbo/blob/main/" + n],
+                  MODEL_LINKS[0]]
+              for n in ("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", "minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors")}
 VAE_NAMES = {"int8": "minimax_h3_video_vae_int8_convrot.safetensors", "fp16": "minimax_h3_video_vae_fp16.safetensors"}
 _VAE_CACHE = {}
 
@@ -3829,9 +3907,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(p, download=q.get("dl", ["0"])[0] == "1")
             return self.send_json({"ok": False, "error": "not found"}, 404)
         if path == "/api/config":
-            return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models()})
+            return self.send_json({"ok": True, "models_dir": str(models_dir()), **scan_models(), "model_links": MODEL_LINKS, "lora_links": LORA_LINKS})
         if path == "/api/depth":
             return self.send_json({"ok": True, **depth_info()})
+        if path == "/api/announce":
+            return self.send_json({"ok": True, "items": announcements()})
         if path == "/api/skills":
             if CLOUD:
                 return self.send_json({"ok": True, "skills": [], "cloud": True})
@@ -4230,7 +4310,8 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_open_url(self):
         """用系统浏览器打开模型下载页。只开名单里的地址。"""
         url = str(self.read_json().get("url") or "")
-        if url not in [u for _, u in MODEL_LINKS]:
+        ann = [b["url"] for it in (ANNOUNCE["items"] or []) for b in it.get("buttons") or []]       # 公告里的按钮
+        if url not in [u for _, u in MODEL_LINKS] + [u for L in LORA_LINKS.values() for _, u in L] + ann:
             return self.send_json({"ok": False, "error": "不在名单里的地址"}, 400)
         if CLOUD:
             return self.send_json({"ok": False, "error": "云端版打不开浏览器"})          # 界面会改成显示/复制地址
