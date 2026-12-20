@@ -1,0 +1,335 @@
+diff --git a/native/apps/tela/serve.h b/native/apps/tela/serve.h
+index 654fc10..e28c958 100644
+--- a/native/apps/tela/serve.h
++++ b/native/apps/tela/serve.h
+@@ -64,12 +64,24 @@ struct RenderResult {
+ 
+ using ProgressFn = std::function<void(int)>;
+ 
++// The newest sampling preview of the video job whose output is `out` (RGB24 [frames, height, width]).
++struct PreviewClip {
++  std::vector<std::uint8_t> rgb;
++  int frames = 0, width = 0, height = 0;
++  double fps = 0.0;
++  int step = 0, steps = 0;
++  bool is_neural = false;  // true: TAEH3 decode; false: linear latent projection
++  std::uint64_t version = 0;
++};
++
+ struct RenderBackend {
+   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
+   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
+   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+   std::function<engine::ResidencyStatus()> residency_status;
+   std::function<void()> cancel;
++  // Empty unless `tela serve --preview ...` turned sampling previews on.
++  std::function<std::optional<PreviewClip>(const std::string& out)> preview;
+   std::function<nlohmann::json()> list_models;
+   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
+   std::function<const engine::Family*(std::string_view)> resolve_family;
+diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
+index 4f0bb3a..3a12127 100644
+--- a/native/apps/tela/serve/http.cpp
++++ b/native/apps/tela/serve/http.cpp
+@@ -6,6 +6,7 @@
+ #include "engine/options.h"
+ #include "engine/pipeline.h"
+ #include "serve/auth.h"
++#include "preview.h"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -14,6 +15,7 @@
+ #include <chrono>
+ #include <csignal>
+ #include <cstdio>
++#include <cstring>
+ #include <filesystem>
+ #include <format>
+ #include <locale>
+@@ -89,6 +91,85 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
+   return {free_b >> 20, total_b >> 20};
+ }
+ 
++// Latest sampling preview, written on the render thread at each TELA_STAGE_STEP_X0 and read by GET /preview.
++struct PreviewStore {
++  bool enabled = false;
++  std::mutex mu;
++  std::string key;
++  PreviewClip clip;
++  std::uint64_t version = 0;
++};
++
++inline constexpr int k_preview_max_side = 512;
++inline constexpr int k_preview_max_frames = 48;
++
++std::pair<int, int> preview_fit(int w, int h, int max_side) {
++  const double s = std::min(1.0, double(max_side) / double(std::max(w, h)));
++  const int ow = std::max(2, int(std::lround(w * s)) & ~1), oh = std::max(2, int(std::lround(h * s)) & ~1);
++  return {ow, oh};
++}
++
++// Copies the step's x0 preview out of the engine: the TAEH3 frames when the engine decoded them, else a linear
++// projection of the denoised latent (no extra model needed). Never throws: a preview must not fail a render.
++void capture_preview(PreviewStore& store, const std::string& key, tela_engine* eng, const tela_progress_event& ev) noexcept {
++  try {
++    PreviewClip clip;
++    clip.step = ev.step + 1, clip.steps = ev.steps;
++    const std::uint8_t* rgb = nullptr;
++    int count = 0, w = 0, h = 0;
++    float fps = 0.f;
++    if (eng && tela_get_preview_frames(eng, &rgb, &count, &w, &h, &fps) == 0 && rgb && count > 0 && w > 0 && h > 0) {
++      const auto [ow, oh] = preview_fit(w, h, k_preview_max_side);
++      const int n = std::min(count, k_preview_max_frames);
++      const std::size_t src_stride = std::size_t(w) * h * 3, dst_stride = std::size_t(ow) * oh * 3;
++      clip.rgb.resize(dst_stride * n);
++      for (int i = 0; i < n; ++i) {
++        const int src_i = n == 1 ? 0 : int(std::lround(double(i) * (count - 1) / (n - 1)));
++        downsample_rgb_box(rgb + src_stride * std::size_t(src_i), w, h, clip.rgb.data() + dst_stride * i, ow, oh);
++      }
++      const double clip_s = fps > 0.f ? double(count) / fps : 0.0;
++      clip.frames = n, clip.width = ow, clip.height = oh, clip.is_neural = true;
++      clip.fps = clip_s > 0.0 ? double(n) / clip_s : 6.0;
++    } else if (ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0) {
++      const int t = ev.video_t, lh = ev.video_h, lw = ev.video_w;
++      const std::size_t hw = std::size_t(lh) * lw, floats = std::size_t(24) * t * hw;
++      std::vector<float> host(floats);
++      if (ev.is_device) {
++        auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
++        if (cudaMemcpyAsync(host.data(), ev.denoised, floats * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
++            cudaStreamSynchronize(stream) != cudaSuccess) {
++          (void)cudaGetLastError();
++          return;
++        }
++      } else {
++        std::memcpy(host.data(), ev.denoised, floats * sizeof(float));
++      }
++      const auto [ow, oh] = preview_fit(lw * 4, lh * 4, k_preview_max_side);
++      const int n = std::min(t, k_preview_max_frames);
++      std::vector<float> frame(std::size_t(24) * hw);
++      std::vector<std::uint8_t> small(hw * 3);
++      const std::size_t dst_stride = std::size_t(ow) * oh * 3;
++      clip.rgb.resize(dst_stride * n);
++      for (int i = 0; i < n; ++i) {
++        const int fi = n == 1 ? 0 : int(std::lround(double(i) * (t - 1) / (n - 1)));
++        for (int c = 0; c < 24; ++c)
++          std::memcpy(frame.data() + std::size_t(c) * hw, host.data() + (std::size_t(c) * t + fi) * hw, hw * sizeof(float));
++        project_latent_rgb(frame.data(), lh, lw, small.data());
++        resize_rgb(small.data(), lw, lh, clip.rgb.data() + dst_stride * i, ow, oh);
++      }
++      const double clip_s = ev.frames > 0 ? double(ev.frames) / 24.0 : 0.0;
++      clip.frames = n, clip.width = ow, clip.height = oh, clip.is_neural = false;
++      clip.fps = clip_s > 0.0 ? double(n) / clip_s : 6.0;
++    } else {
++      return;
++    }
++    std::lock_guard<std::mutex> lk(store.mu);
++    clip.version = ++store.version;
++    store.key = key, store.clip = std::move(clip);
++  } catch (...) {
++  }
++}
++
+ struct ServerState {
+   tela_engine* engine = nullptr;
+   std::atomic<tela_engine*> live_engine{nullptr};
+@@ -98,15 +179,21 @@ struct ServerState {
+   std::vector<parse::ModelRoot> model_roots;
+   std::vector<std::string> last_options;
+   std::mutex render_mu;
++  PreviewStore preview;
+ };
+ 
+ struct RelayCtx {
+   const ProgressFn* on_progress = nullptr;
+   int last_pct = 0;
++  PreviewStore* preview = nullptr;
++  tela_engine* engine = nullptr;
++  const std::string* key = nullptr;
+ };
+ 
+ void relay_progress(void* raw, const tela_progress_event* ev) {
+   auto* ctx = static_cast<RelayCtx*>(raw);
++  if (ctx && ev && ev->stage == TELA_STAGE_STEP_X0 && ctx->preview && ctx->key)
++    capture_preview(*ctx->preview, *ctx->key, ctx->engine, *ev);
+   if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
+   int pct = ctx->last_pct;
+   switch (ev->stage) {
+@@ -180,8 +267,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
+     const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                             job.prompt_neg, job.cfg);
+-    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
+-    if (on_progress) tela_set_progress(st.engine, &relay_progress, &rctx);
++    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, st.preview.enabled ? &st.preview : nullptr, st.engine, &job.out};
++    if (on_progress || rctx.preview) tela_set_progress(st.engine, &relay_progress, &rctx);
+     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+ 
+     tela_outputs out{};
+@@ -326,8 +413,13 @@ int serve(const ServeConfig& cfg) {
+   };
+   const ScopeGuard close_engine{close_engine_now};
+   st.device = cfg.device, st.video_encode = cfg.video_encode;
++  // Sampling previews stay off unless `--preview` is given: on/auto (TAEH3 when found in vae_approx/ or vae/,
++  // else a linear latent projection), vae, linear, or a TAEH3 path. Served by GET /v1/videos/{id}/preview.
++  const std::string preview_opt = ascii_lower(find_option_value(cfg.engine_options, "preview"));
++  st.preview.enabled = !preview_opt.empty() && preview_opt != "off" && preview_opt != "0" && preview_opt != "false" &&
++                       preview_opt != "none";
+   partition_startup_options(cfg.engine_options, st.policy);
+-  st.policy.global_options.emplace_back("preview=off");
++  if (!st.preview.enabled) st.policy.global_options.emplace_back("preview=off");
+   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
+   st.model_roots = parse::model_search_roots(explicit_models);
+ 
+@@ -371,6 +463,14 @@ int serve(const ServeConfig& cfg) {
+   };
+   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
+   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
++  if (st.preview.enabled) {
++    log("serve", std::format("sampling previews on ({}): GET /v1/videos/{{id}}/preview", preview_opt));
++    backend.preview = [&](const std::string& out) -> std::optional<PreviewClip> {
++      std::lock_guard<std::mutex> lk(st.preview.mu);
++      if (st.preview.key != out || st.preview.clip.frames <= 0) return std::nullopt;
++      return st.preview.clip;
++    };
++  }
+ 
+   HttpServer server(std::move(backend), cfg.host, cfg.port);
+   server.start();
+@@ -386,7 +486,7 @@ int serve(const ServeConfig& cfg) {
+     try {
+       std::vector<std::string> open_options{"preload-codecs=on"};
+       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+-      open_options.emplace_back("preview=off");
++      if (!st.preview.enabled) open_options.emplace_back("preview=off");
+       std::vector<const char*> ptrs;
+       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
+       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
+diff --git a/native/apps/tela/serve/internal.h b/native/apps/tela/serve/internal.h
+index 93a849e..4369906 100644
+--- a/native/apps/tela/serve/internal.h
++++ b/native/apps/tela/serve/internal.h
+@@ -112,6 +112,13 @@ struct ServerCore {
+   mutable std::mutex model_mu;
+   std::string default_model;
+ 
++  std::mutex preview_mu;
++  std::string preview_key;
++  std::uint64_t preview_version = 0;
++  std::string preview_mp4;
++  int preview_step = 0, preview_steps = 0;
++  bool preview_neural = false;
++
+   std::mutex img_mu;
+   std::map<std::string, ImageArtifact> images;
+   std::deque<std::string> image_order;
+@@ -136,6 +143,8 @@ struct ServerCore {
+   std::vector<nlohmann::json> list_videos(bool asc);
+   std::optional<nlohmann::json> get_video_json(const std::string& id);
+   ArtifactLookup get_video_artifact(const std::string& id);
++  // Output path of a queued or running job (the preview key); nullopt when the job is unknown.
++  std::optional<std::pair<VideoJobStatus, std::string>> get_video_preview_key(const std::string& id);
+   RemixSource get_video_remix_source(const std::string& id);
+   DeleteResult delete_video(const std::string& id);
+   void handle_video_events(httplib::Response& res, std::string_view id);
+diff --git a/native/apps/tela/serve/jobs.cpp b/native/apps/tela/serve/jobs.cpp
+index d5ed3fa..681325f 100644
+--- a/native/apps/tela/serve/jobs.cpp
++++ b/native/apps/tela/serve/jobs.cpp
+@@ -170,6 +170,14 @@ ArtifactLookup serve_detail::ServerCore::get_video_artifact(const std::string& i
+   return {ArtifactLookup::Status::ok, it->second->artifact};
+ }
+ 
++std::optional<std::pair<VideoJobStatus, std::string>> serve_detail::ServerCore::get_video_preview_key(const std::string& id) {
++  std::lock_guard<std::mutex> lk(jobs_mu);
++  reap_expired_locked(*this);
++  const auto it = jobs.find(id);
++  if (it == jobs.end()) return std::nullopt;
++  return std::make_pair(it->second->status, it->second->spec.out);
++}
++
+ RemixSource serve_detail::ServerCore::get_video_remix_source(const std::string& id) {
+   std::lock_guard<std::mutex> lk(jobs_mu);
+   reap_expired_locked(*this);
+diff --git a/native/apps/tela/serve/routes.cpp b/native/apps/tela/serve/routes.cpp
+index f7ce837..ffeb6bb 100644
+--- a/native/apps/tela/serve/routes.cpp
++++ b/native/apps/tela/serve/routes.cpp
+@@ -1091,12 +1091,65 @@ void handle_legacy_render(serve_detail::ServerCore& s, const httplib::Request& r
+   }
+ }
+ 
++// Newest sampling preview of a queued/running job as a small mp4 (no audio). 404: no such job or previews off;
++// 204: no step has finished yet. Headers: x-preview-step, x-preview-steps, x-preview-kind (neural|linear).
++void handle_video_preview(serve_detail::ServerCore& s, const std::string& id, httplib::Response& res) {
++  if (!s.backend.preview) {
++    send_json(res, 404, openai_error(404, "sampling previews are off; start tela serve with --preview on", "id",
++                                     "preview_disabled"));
++    return;
++  }
++  const auto key = s.get_video_preview_key(id);
++  if (!key) {
++    send_json(res, 404, openai_error(404, "video job not found: " + id, "id"));
++    return;
++  }
++  std::string mp4;
++  int step = 0, steps = 0;
++  bool neural = false;
++  {
++    std::lock_guard<std::mutex> lk(s.preview_mu);
++    std::optional<PreviewClip> clip = s.backend.preview(key->second);
++    if (!clip) {
++      res.status = 204;
++      res.set_header("Cache-Control", "no-store");
++      return;
++    }
++    if (s.preview_key != key->second || s.preview_version != clip->version || s.preview_mp4.empty()) {
++      const fs::path tmp = s.work_dir / (id + ".preview.mp4");
++      tela_outputs o{};
++      o.frames = clip->rgb.data(), o.frame_count = clip->frames, o.width = clip->width, o.height = clip->height;
++      engine::VideoEncodeOptions enc{};
++      enc.crf = 26, enc.preset = "veryfast";
++      engine::write_clip(o, tmp, enc, std::clamp(clip->fps, 1.0, 24.0));
++      std::string bytes;
++      {
++        std::ifstream f(tmp, std::ios::binary);
++        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++      }
++      std::error_code ec;
++      fs::remove(tmp, ec);
++      if (bytes.empty()) throw std::runtime_error("preview: encoding produced no data");
++      s.preview_key = key->second, s.preview_version = clip->version, s.preview_mp4 = std::move(bytes);
++      s.preview_step = clip->step, s.preview_steps = clip->steps, s.preview_neural = clip->is_neural;
++    }
++    mp4 = s.preview_mp4, step = s.preview_step, steps = s.preview_steps, neural = s.preview_neural;
++  }
++  res.status = 200;
++  res.set_header("Cache-Control", "no-store");
++  res.set_header("x-preview-step", std::to_string(step));
++  res.set_header("x-preview-steps", std::to_string(steps));
++  res.set_header("x-preview-kind", neural ? "neural" : "linear");
++  res.set_content(std::move(mp4), "video/mp4");
++}
++
+ std::optional<std::string> allowed_methods_for(const serve_detail::ServerCore& s, std::string_view p) {
+   if (p == "/livez" || p == "/readyz" || p == "/health" || p == "/metrics" || p == "/v1/models" ||
+       p == "/v1/refmods" || single_segment_suffix(p, "/v1/models/") ||
+       single_segment_between(p, "/v1/images/", "/content") ||
+       single_segment_between(p, "/v1/videos/", "/content") ||
+-      single_segment_between(p, "/v1/videos/", "/events"))
++      single_segment_between(p, "/v1/videos/", "/events") ||
++      single_segment_between(p, "/v1/videos/", "/preview"))
+     return "GET";
+   if (p == "/free" || (p == "/render" && s.backend.allow_legacy_render) || p == "/v1/images/generations" ||
+       p == "/v1/images/edits" || single_segment_between(p, "/v1/videos/", "/remix"))
+@@ -1184,6 +1237,10 @@ void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req,
+     s.handle_video_events(res, *id_sv);
+     return;
+   }
++  if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
++    handle_video_preview(s, std::string(*id_sv), res);
++    return;
++  }
+   if (const auto id_sv = single_segment_suffix(p, "/v1/videos/")) {
+     const std::string id(*id_sv);
+     if (const auto body = s.get_video_json(id)) {

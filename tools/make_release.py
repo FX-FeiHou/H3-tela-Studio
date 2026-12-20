@@ -62,6 +62,7 @@ AI 控制（MCP）
 包里带的第三方组件各按各的许可：
   tela 引擎    bin\\LICENSE-tela.txt（Sfumato Source-Available Community License）
                引擎用到的第三方库见 bin\\THIRD_PARTY_NOTICES-tela.txt，引擎带的 FFmpeg 库见 bin\\LICENSE-LGPL-2.1-tela.txt
+               bin\\tela.exe 是在官方源码上加了采样预览补丁后自己编译的，改动见 bin\\tela-modifications.patch
   FFmpeg       ffmpeg\\LICENSE.txt（GPLv3），来源见 ffmpeg\\README.txt
   Python       python\\LICENSE.txt
   WebView2     desktop\\lib\\WebView2-LICENSE.txt
@@ -129,6 +130,8 @@ def main():
         shutil.copy2(ROOT / "third_party" / "tela-LICENSE.txt", dest / "bin" / "LICENSE-tela.txt")
         if (ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt").is_file():      # 0.5 以后的引擎带的第三方库声明
             shutil.copy2(ROOT / "third_party" / "tela-THIRD_PARTY_NOTICES.txt", dest / "bin" / "THIRD_PARTY_NOTICES-tela.txt")
+        for pf in sorted((ROOT / "third_party").glob("tela-serve-preview-*.patch"))[-1:]:   # tela.exe 是加了采样预览补丁自己编的：改动跟着走
+            shutil.copy2(pf, dest / "bin" / "tela-modifications.patch")
         if (ROOT / "third_party" / "tela-LICENSE.LGPL-2.1.txt").is_file():         # 0.5.24 起引擎自带 FFmpeg 库（LGPL）
             shutil.copy2(ROOT / "third_party" / "tela-LICENSE.LGPL-2.1.txt", dest / "bin" / "LICENSE-LGPL-2.1-tela.txt")
     wl = HERE / "launcher" / "webview2" / "WebView2-LICENSE.txt"

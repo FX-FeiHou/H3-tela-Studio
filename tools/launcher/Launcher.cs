@@ -13,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Microsoft.Web.WebView2.Core;
@@ -362,12 +363,19 @@ sealed class Shell : Form {
     readonly string boundsFile;
     static readonly Color Dark = Color.FromArgb(9, 7, 15);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+    [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    // 界面缩放：设置里的 ui_zoom，"auto" 或 0.7~1.3。自动 = Windows 缩放 150% 及以上、窗口又放不下整个界面时缩小，最小 75%
+    string uiZoom = "auto";
+    readonly System.Windows.Forms.Timer zoomTimer = new System.Windows.Forms.Timer { Interval = 150 };
 
     public Shell() {
         Text = UpdateCore.AppTitle; BackColor = Dark; ForeColor = Color.White; MinimumSize = new Size(1100, 700);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         boundsFile = Path.Combine(Entry.Root, "webui", "data", "window.json");
         LoadBounds();
+        uiZoom = ReadUiZoom();
+        zoomTimer.Tick += delegate { zoomTimer.Stop(); ApplyZoom(); };
+        Resize += delegate { zoomTimer.Stop(); zoomTimer.Start(); };
         splash = new Splash { Dock = DockStyle.Fill };
         Controls.Add(splash);
         service = new Service(Entry.Root);
@@ -380,6 +388,37 @@ sealed class Shell : Form {
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
         try { int on = 1; if (DwmSetWindowAttribute(Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref on, 4); } catch { }   // 深色标题栏
+    }
+    const int WM_DPICHANGED = 0x02E0;
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if (m.Msg == WM_DPICHANGED) { zoomTimer.Stop(); zoomTimer.Start(); }     // 拖到缩放比例不同的另一块屏上
+    }
+    static string ReadUiZoom() {
+        try {
+            var d = UpdateCore.Json().Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(Entry.Root, "webui", "data", "settings.json")));
+            object v; return d.TryGetValue("ui_zoom", out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : "auto";
+        } catch { return "auto"; }
+    }
+    double DpiScale() {
+        try { uint d = GetDpiForWindow(Handle); if (d > 0) return d / 96.0; } catch { }
+        try { using (var g = CreateGraphics()) return g.DpiX / 96.0; } catch { return 1; }
+    }
+    double ZoomWanted() {
+        double v;
+        if (uiZoom != "auto" && Double.TryParse(uiZoom, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && v >= 0.5 && v <= 2) return v;
+        double s = DpiScale();
+        if (s < 1.5) return 1;
+        double w = ClientSize.Width / s, h = ClientSize.Height / s;          // 换算成 100% 缩放下的大小
+        return Math.Max(0.75, Math.Min(1, Math.Min(w / 1700, h / 940)));
+    }
+    void ApplyZoom() {
+        if (view == null || view.CoreWebView2 == null || WindowState == FormWindowState.Minimized || ClientSize.Width < 50) return;
+        double z = Math.Round(ZoomWanted(), 2);
+        try {
+            if (Math.Abs(view.ZoomFactor - z) > 0.005) view.ZoomFactor = z;
+            view.CoreWebView2.PostWebMessageAsJson("{\"ui_zoom_now\":" + z.ToString(CultureInfo.InvariantCulture) + "}");   // 设置页显示「自动 · 85%」
+        } catch { }
     }
     void LoadBounds() {
         var area = Screen.PrimaryScreen.WorkingArea;
@@ -449,9 +488,16 @@ sealed class Shell : Form {
             if (e.PermissionKind == CoreWebView2PermissionKind.Notifications || e.PermissionKind == CoreWebView2PermissionKind.ClipboardRead) e.State = CoreWebView2PermissionState.Allow;
         };
         core.ContainsFullScreenElementChanged += delegate { SetFull(core.ContainsFullScreenElement); };
+        // 页面发来的界面缩放设置（打开页面时和改设置时各发一次）
+        core.WebMessageReceived += delegate(object s, CoreWebView2WebMessageReceivedEventArgs e) {
+            try {
+                var d = UpdateCore.Json().Deserialize<Dictionary<string, object>>(e.WebMessageAsJson);
+                object v; if (d != null && d.TryGetValue("ui_zoom", out v)) { uiZoom = v == null ? "auto" : Convert.ToString(v, CultureInfo.InvariantCulture); ApplyZoom(); }
+            } catch { }
+        };
         core.ProcessFailed += delegate { try { BeginInvoke((Action)delegate { try { core.Reload(); } catch { } }); } catch { } };
         bool shown = false;
-        core.NavigationCompleted += delegate { if (shown) return; shown = true; view.Visible = true; view.BringToFront(); splash.Visible = false; view.Focus(); };
+        core.NavigationCompleted += delegate { ApplyZoom(); if (shown) return; shown = true; view.Visible = true; view.BringToFront(); splash.Visible = false; view.Focus(); };
         core.Navigate(service.Url);
         // 后台自己没了（崩了、被结束）：说清楚，别留一个白窗口
         if (!service.Attached) {

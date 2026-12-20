@@ -10,6 +10,8 @@
 | Microsoft WebView2 SDK | `desktop/lib/` | 见 `desktop/lib/WebView2-LICENSE.txt` | https://www.nuget.org/packages/Microsoft.Web.WebView2 |
 | Inter、JetBrains Mono、Space Grotesk 字体 | `webui/static/fonts/` | SIL Open Font License 1.1 | 各字体官方仓库 |
 
+`bin/tela.exe` 不是官方原版：是在 tela v0.5.25 官方源码上加了一个补丁（让 `tela serve` 能输出采样预览）后自己编译的，按原许可（BSL 1.1 + Additional Use Grant）分发。补丁原文：包里的 `bin/tela-modifications.patch`，仓库里的 `third_party/tela-serve-preview-0.5.25.patch`。`bin/` 里的其他 DLL 是官方原版。
+
 模型不在包里，模型的许可以各自发布页为准。
 
 ## 原片脸部模糊用到的库和模型

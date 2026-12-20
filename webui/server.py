@@ -84,11 +84,13 @@ DEFAULT_SETTINGS = {
     "spark": "on",        # tela 的稀疏注意力：on 快但少算一部分注意力，off 画质更接近 ComfyUI 但明显变慢
     "crf": 12,            # 成片 H.264 的 CRF：0 无损，数字越大文件越小、画质越差
     "cache_dir": "",      # tela 的缓存位置（TELA_CACHE），留空 = tela 默认的 用户文件夹\.cache\h3
+    "sample_preview": "on",  # 采样预览：tela 每采样一步交一段预览视频（2.5 起自带的 tela 才有）
     "spark_reuse": "auto",  # Spark 分块复用（0.5.20 起）：auto = tela 默认，on / off 强制
     "spectral": "off",    # 0.5.23 起：Spectral 由粗到细提速，off / on / speed；不兼容的任务自动不用
     "step_cache": "off",  # 0.5.24 起：LiteCa 步数缓存，off / liteca；只对 10 步以上的 euler 类采样起作用
     "video_codec": "libx264",  # 0.5.24 起：成片编码 libx264（CPU）或 nvenc（显卡，失败自动退回 CPU）
     "depth_model": "",    # 人脸白模用的 Depth-Anything-V2 Large 文件；留空 = 在模型目录里找
+    "ui_zoom": "auto",    # 界面缩放（只在 Studio 窗口里起作用）：auto 或 0.5~2
 }
 
 
@@ -116,6 +118,18 @@ except Exception:
     pass
 save_json(SETTINGS_FILE, SETTINGS)
 _TELA_PORT = [int(SETTINGS.get("tela_port") or 8765)]   # 这次 tela 实际监听的端口（设置的端口被占时会换）
+
+
+def taeh3_file():
+    """采样预览的清晰版要 TAEH3 小解码模型（tela 在模型目录的 vae_approx/、vae/ 里找）。返回找到的文件名，没有返回空。"""
+    for sub in ("vae_approx", "vae"):
+        for name in ("taeh3_decoder_int8.safetensors", "taeh3.safetensors"):
+            try:
+                if (models_dir() / sub / name).is_file():
+                    return f"{sub}/{name}"
+            except OSError:
+                pass
+    return ""
 
 
 def tela_url():
@@ -412,7 +426,8 @@ def tela_opts():
     new = tela_caps()["new"]          # 老引擎没有这两个参数，改了也不该重启它
     return (te if te != TE_NAME else "", str(SETTINGS.get("vae_enc") or "auto"), str(SETTINGS.get("vae_dec") or "auto"), str(SETTINGS.get("vae_file") or ""),
             str(SETTINGS.get("gpu_limit") or "off") if new else "off", str(SETTINGS.get("text_quant") or "auto") if new else "auto",
-            str(gpu_index()), str(SETTINGS.get("spark_reuse") or "auto"))
+            str(gpu_index()), str(SETTINGS.get("spark_reuse") or "auto"),
+            str(SETTINGS.get("sample_preview") or "on") if tela_caps().get("preview") else "off")
 
 
 def _hardlink(src, dst):
@@ -422,9 +437,79 @@ def _hardlink(src, dst):
         os.link(src, dst)
 
 
+def _is_dir_link(p):
+    """目录链接（junction 或符号链接）本身。删它只删链接，不碰里面的东西。"""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return os.path.islink(p) or bool(getattr(st, "st_file_attributes", 0) & 0x400)     # 0x400 = FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def _remove_links(p):
+    """删影子目录（或其中一项）：目录链接只删链接本身、绝不进去；文件只删还有别的名字的硬链接 / 符号链接，
+    原文件不会受影响。只有一份的真文件（不该出现在这里）不删。返回没删掉的个数。"""
+    p = Path(p)
+    try:
+        if _is_dir_link(p):
+            try:
+                os.rmdir(p)                                  # junction、目录符号链接
+            except OSError:
+                os.unlink(p)                                 # 文件符号链接
+            return 0
+        if p.is_file():
+            if os.lstat(p).st_nlink > 1:
+                os.unlink(p)
+                return 0
+            return 1
+        if not p.is_dir():
+            return 0
+        left = sum(_remove_links(c) for c in list(p.iterdir()))
+        if not left:
+            os.rmdir(p)
+        return left
+    except OSError:
+        return 1
+
+
+def _same(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def shadow_dir():
+    """影子模型目录：和链接文件夹放在一起（同一个盘、纯英文路径），每个模型目录只有一个，不放进模型目录里。"""
+    v = tela_view_dir()
+    return v.parent / v.name.replace("view-", "shadow-", 1)
+
+
+def _drop_old_shadows(m):
+    """2.3 及以前的影子目录建在 模型目录\_h3tela_shadow\<编号> 里，换一次设置多一个。只删链接，原模型不动。"""
+    old = m / "_h3tela_shadow"
+    if old.is_dir() and not _is_dir_link(old):
+        left = _remove_links(old)
+        log("已清掉旧版本在模型目录里建的影子文件夹 _h3tela_shadow（里面都是链接，原模型没动）" if not left
+            else f"旧的影子文件夹 {old} 里有 {left} 项没删掉（可能 tela 还开着），下次启动再清")
+
+
+def _shadow_file(src, dst):
+    """影子目录里的单个模型文件：硬链接（同一个盘，不占空间）；不在一个盘上时退成符号链接。"""
+    if dst.exists() or os.path.lexists(dst):
+        try:
+            if os.path.samefile(dst, src):
+                return
+        except OSError:
+            pass
+        os.unlink(dst)
+    _view_link(src, dst)
+
+
 def tela_models():
     """交给 tela 的模型目录和缓存标记。没手动换文本编码器、视频 VAE 就是原目录。
-    换了的话另建一个「影子」目录：里面全是指向原文件的链接，只把选中的那个文件挂在 tela 认的名字上。原文件不动、不占空间。"""
+    换了的话另建一个「影子」目录（shadow_dir，在链接文件夹旁边，不在模型目录里）：模型目录下每个类别都用目录链接挂过去，
+    只把选中的文本编码器 / 视频 VAE 用文件链接挂在 tela 认的名字上。全是链接，原文件不动、不占空间；每个模型目录只有一个影子。"""
     m = models_dir()
     te = tela_opts()[0]
     te_src = m / "text_encoders" / te if te else None
@@ -436,27 +521,37 @@ def tela_models():
         log(f"设置里选的视频 VAE 不在了或用不了：{SETTINGS.get('vae_file')}，改用自动扫描")
     if vae_src and vae_src.parent == m / "vae" and vae_src.name == VAE_NAMES[kind]:
         vae_src = None                                   # 选的就是标准名字的那个，不用绕
+    _drop_old_shadows(m)
+    sh = shadow_dir()
     if not te_src and not vae_src:
+        if sh.exists():
+            _remove_links(sh)                            # 改回默认后，影子目录用不着了
         return m, ""
     te_tag = hashlib.sha1(str(te_src).lower().encode("utf-8")).hexdigest()[:8] if te_src else ""
-    tag = te_tag if not vae_src else hashlib.sha1(f"{te_src}|{vae_src}".lower().encode("utf-8")).hexdigest()[:8]
-    sh = m / "_h3tela_shadow" / tag
+    own = {x for x, on in (("text_encoders", te_src), ("vae", vae_src)) if on}      # 这两个文件夹在影子里是真文件夹，里面是文件链接
     try:
         sh.mkdir(parents=True, exist_ok=True)
-        for sub in ("diffusion_models", "loras", "refmods") + (() if te_src else ("text_encoders",)) + (() if vae_src else ("vae",)):
-            if (m / sub).is_dir():
-                _mkjunction(m / sub, sh / sub)
+        subs = {p.name: p for p in m.iterdir() if p.is_dir() and not p.name.startswith((".", "_h3tela"))}
+        for e in list(sh.iterdir()):                     # 上次留下、这次用不着或类型变了的（文件夹链接 ↔ 真文件夹）先拿掉
+            link = _is_dir_link(e)
+            if e.name not in subs or (e.name in own) == link or (link and not _same(e, subs[e.name])):
+                _remove_links(e)
+        for name, p in subs.items():                     # 模型目录下的每个类别都挂过去（latent 放大、ControlNet、dial、超分……），不只是主模型和 LoRA
+            if name not in own and not (sh / name).exists():
+                _mkjunction(p, sh / name)
         if te_src:
-            (sh / "text_encoders").mkdir(exist_ok=True)
-            if (m / "text_encoders" / "qwen2-tokenizer").is_dir():
-                _mkjunction(m / "text_encoders" / "qwen2-tokenizer", sh / "text_encoders" / "qwen2-tokenizer")
-            _hardlink(te_src, sh / "text_encoders" / TE_NAME)
+            d = sh / "text_encoders"
+            d.mkdir(exist_ok=True)
+            if (m / "text_encoders" / "qwen2-tokenizer").is_dir() and not (d / "qwen2-tokenizer").exists():
+                _mkjunction(m / "text_encoders" / "qwen2-tokenizer", d / "qwen2-tokenizer")
+            _shadow_file(te_src, d / TE_NAME)
         if vae_src:
-            (sh / "vae").mkdir(exist_ok=True)
+            d = sh / "vae"
+            d.mkdir(exist_ok=True)
             for f in (m / "vae").iterdir():              # 其余的 VAE（音频、生图、另一种精度的视频 VAE）照原样带过去
                 if f.is_file() and f.suffix == ".safetensors" and f.name != VAE_NAMES[kind]:
-                    _hardlink(f, sh / "vae" / f.name)
-            _hardlink(vae_src, sh / "vae" / VAE_NAMES[kind])
+                    _shadow_file(f, d / f.name)
+            _shadow_file(vae_src, d / VAE_NAMES[kind])
         if not (sh / "diffusion_models").exists():
             raise OSError("目录链接没建成")
     except OSError as e:
@@ -833,7 +928,8 @@ def tela_caps():
                 pass
         _TELA_CAPS.clear()
         _TELA_CAPS[key] = {"legacy_flag": b"allow-legacy-render" in blob, "multi_audio": b"multiple voice refs" in blob,
-                           "v1": b"allow-local-paths" in blob,   # 能走 /v1/videos、/v1/images（本机路径直接传）
+                           "v1": b"allow-local-paths" in blob,
+                           "preview": b"sampling previews are off" in blob,   # 自编译 tela 加的 GET /v1/videos/{id}/preview   # 能走 /v1/videos、/v1/images（本机路径直接传）
                            "new": b"allow-legacy-render" in blob,   # new = 0.5 以后的引擎：多段参考视频、局部重绘、RefMod、新采样器都在这一代
                            # 0.5.19 / 0.5.20 加的：latent 放大二采、像素超分、ControlNet、dial、参考图 match/max/prompt、res_2s、音频分段锁定
                            "lup": b"latent-upscaler" in blob, "ups": b"--upscaler" in blob, "cn": b"--controlnet" in blob,
@@ -2267,7 +2363,9 @@ class TelaServe:
             for f, st, mode in map(lora_key, loras):
                 cmd += ["--lora", f"{lora_arg(f)}:{st}" + (f":{mode}" if mode else "")]
             self.spark = "off" if SETTINGS.get("spark") == "off" else "on"
-            cmd += ["--spark", self.spark, "--preview", "off"]
+            # 采样预览：自编译的 tela 才有；有 taeh3 小模型出清晰预览，没有就出粗略预览，不会去下载
+            pv = "on" if tela_caps().get("preview") and SETTINGS.get("sample_preview", "on") != "off" else "off"
+            cmd += ["--spark", self.spark, "--preview", pv]
             if tela_caps().get("reblock") and SETTINGS.get("spark_reuse") in ("on", "off"):
                 cmd += ["--spark-reblock-reuse", SETTINGS["spark_reuse"]]
             vb = vram_flag()
@@ -2716,8 +2814,10 @@ def blur_ref(video, setting, jid, job=None):
 CHAINS = {}          # 一次分镜 md 的各块成片：{chain_id: {块序号: 成片路径}}
 
 
-def merge_videos(files, out):
-    """把几段成片按顺序接成一个视频：尺寸统一成第一段的，24 帧/秒。每段都有声音才带声音。"""
+def merge_videos(files, out, keeps=None):
+    """把几段成片按顺序接成一个视频：尺寸统一成第一段的，24 帧/秒。每段都有声音才带声音。
+    keeps：每段只留前面多少秒（None = 整段）。按镜头分段生成时，生成的帧数往上取了一档，尾巴上多出来的是下一个镜头的开头，要裁掉。"""
+    keeps = keeps or [None] * len(files)
     metas = [probe(f) for f in files]
     w, h = int(metas[0].get("width") or 0), int(metas[0].get("height") or 0)
     if not w or not h:
@@ -2729,9 +2829,12 @@ def merge_videos(files, out):
         cmd += ["-i", str(f)]
     fc = ""
     for i in range(len(files)):
-        fc += f"[{i}:v]fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];"
+        k = keeps[i]
+        vt = f"trim=duration={k:.3f},setpts=PTS-STARTPTS," if k else ""
+        at = f"atrim=duration={k:.3f},asetpts=PTS-STARTPTS," if k else ""
+        fc += f"[{i}:v]{vt}fps=24,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[v{i}];"
         if audio:
-            fc += f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}];"
+            fc += f"[{i}:a]{at}aresample=48000,aformat=channel_layouts=stereo[a{i}];"
     fc += "".join(f"[v{i}]" + (f"[a{i}]" if audio else "") for i in range(len(files)))
     fc += f"concat=n={len(files)}:v=1:a={1 if audio else 0}[v]" + ("[a]" if audio else "")
     cmd += ["-filter_complex", fc, "-map", "[v]"] + (["-map", "[a]", "-c:a", "aac", "-b:a", "192k"] if audio else [])
@@ -2764,35 +2867,40 @@ def chain_done(job):
     if not cid:
         return
     outs = CHAINS.setdefault(cid, {})
+    what = "按镜头分段" if ch.get("shots") else "分镜 md"
     if job.get("status") == "done" and job.get("out") and Path(job["out"]).is_file():
-        outs[int(ch.get("index") or 0)] = job["out"]
+        try:
+            keep = float(ch.get("keep") or 0) or None
+        except (TypeError, ValueError):
+            keep = None
+        outs[int(ch.get("index") or 0)] = (job["out"], keep)
     if not ch.get("last"):
         return
     CHAINS.pop(cid, None)
     total = int(ch.get("total") or 0)
     if not ch.get("merge") or job.get("cancel") or len(outs) < 2:
         return
-    files = [outs[i] for i in sorted(outs)]
+    files, keeps = [outs[i][0] for i in sorted(outs)], [outs[i][1] for i in sorted(outs)]
     if len(files) < total:
-        log(f"分镜 md：{total} 块里有 {total - len(files)} 块没有成片，合并结果里会缺这些块")
+        log(f"{what}：{total} 段里有 {total - len(files)} 段没有成片，合并结果里会缺这些段")
     t0 = time.time()
     out = OUTPUTS / f"{time.strftime('%Y%m%d_%H%M%S')}_{job['tab']}_{cid[:6]}_merged.mp4"
     try:
-        log(f"分镜 md：合并 {len(files)} 块…")
-        merge_videos(files, out)
+        log(f"{what}：合并 {len(files)} 段…")
+        merge_videos(files, out, keeps)
     except Exception as e:
-        log(f"分镜 md：合并失败：{e}")
+        log(f"{what}：合并失败：{e}")
         return
     meta = probe(out)
     rec = {"id": uuid.uuid4().hex, "tab": job["tab"], "status": "done", "error": None, "form": job.get("form"), "profile": job.get("profile"),
-           "request": {"prompt": f"分镜 md 合并 · {len(files)} 块", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
+           "request": {"prompt": f"{what}合并 · {len(files)} 段", "frames": round(float(meta.get("duration") or 0) * 24), "size": (job.get("request") or {}).get("size")},
            "trim": None, "cut": None, "expand": False, "prompt_sent": None, "request_sent": None,
            "out": str(out), "out_meta": meta, "poster": make_poster(out, "video"), "result": None, "merged": True,
            "created_at": t0, "started_at": t0, "render_started": t0, "finished_at": time.time(), "star": False}
     with HIST_LOCK:
         HISTORY.insert(0, rec)
     save_history()
-    log(f"分镜 md：已合并成 {out.name}")
+    log(f"{what}：已合并成 {out.name}")
 
 
 # ---------------------------------------------------------------- 提示词补齐（固定规则，不调用大模型）
@@ -2807,7 +2915,7 @@ SCENE_RE = re.compile(r"(场景|背景|环境)[^。；;\n]{0,12}<Picture\s*(\d+)
 #   中文通用模板、英文一句话、tela 文档示例那种英文六段式，CFG 1 时全部原样照抄参考视频；
 #   下面这份英文模板 + CFG 1.5 + 反向提示词，两个种子都整段换成功，没有多出图里没有的配饰。
 #   模板里不写任何具体外观；提到“项链”“耳环”这类词会让成片凭空多出这些东西，所以只保留眼镜这一条。
-REPLACE_CFG = 1.5
+REPLACE_CFG = 1.0          # 2.4 起和 ComfyUI 原生工作流一样用 1（1.5 时每步算两遍，慢一倍）
 REPLACE_NEG = "the original performer from the guide video, unchanged face, unchanged clothes"      # 英文模板用
 REPLACE_NEG_ZH = "参考视频里原来的表演者，没有变化的脸，没有变化的衣服"
 REPLACE_MARK = "<Subject 1>：<Picture 1> 里的人物"      # 中文人物替换模板的开头，用来认出“这是自动补齐的人物替换”
@@ -3227,10 +3335,9 @@ def run_job(job):
             job["prompt_sent"] = full
             zh_tpl = full.startswith("subject_definitions:\n" + REPLACE_MARK)
             if zh_tpl or full.startswith("subject_definitions:\n<Subject 1>: The person shown in"):
-                # 人物替换：CFG 1 时模型会照抄参考视频，把引导强度提到 1.5 并配一句反向提示词（采样时间约翻倍）
+                # 人物替换：没指定 CFG 时用 REPLACE_CFG；用户自己调到 1 以上时配一句反向提示词，减少照抄原片
                 if req.get("cfg") in (None, ""):
                     req["cfg"] = REPLACE_CFG
-                    log(f"人物替换：没有指定 CFG，自动设为 {REPLACE_CFG}（CFG 1 会照抄原片）")
                 try:
                     cur = float(req.get("cfg") or 1)
                 except Exception:
@@ -3587,6 +3694,40 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def job_preview(self, jid, have):
+        """正在跑的任务的采样预览：转发 tela 的 GET /v1/videos/{id}/preview（一小段没声音的 mp4）。
+        204 = 还没有新的一步；404 = 这版 tela 没有预览或设置里关了，界面就不再问了。"""
+        cur = CURRENT["job"]
+        if not tela_caps().get("preview") or SETTINGS.get("sample_preview", "on") == "off":
+            return self.send_json({"ok": False, "error": "采样预览没开"}, 404)
+        vid = cur.get("tela_id") if cur and cur.get("id") == jid else None
+        data, hdr = None, {}
+        if vid:
+            try:
+                with urllib.request.urlopen(tela_url() + f"/v1/videos/{vid}/preview", timeout=20) as r:
+                    hdr = {k: r.headers.get(f"x-preview-{k}") or "" for k in ("step", "steps", "kind")}
+                    if r.status == 200 and hdr["step"] != have:
+                        data = r.read()
+            except urllib.error.HTTPError as e:
+                if e.code == 404 and b"preview_disabled" in e.read():
+                    return self.send_json({"ok": False, "error": "tela 没开采样预览"}, 404)
+            except (urllib.error.URLError, OSError):
+                pass
+        if not data:
+            self.send_response(204)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Step", hdr["step"])
+        self.send_header("X-Steps", hdr["steps"])
+        self.send_header("X-Kind", hdr["kind"])
+        self.end_headers()
+        self.wfile.write(data)
+
     def send_file(self, p: Path, download=False):
         size = p.stat().st_size
         ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
@@ -3716,7 +3857,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
                                    "own_models": os.environ.get("TELA_STUDIO_MODELS") or str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "auto_vram": auto_vram_budget(), "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
-                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(),
+                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(), "taeh3": taeh3_file(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", ""), "cloud": CLOUD})
         if path == "/api/refmods":
             return self.send_json({"ok": True, "refmods": list_refmods(), "dir": str(refmod_dir())})
@@ -3728,6 +3869,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True} if CLOUD else UPDATER.snapshot())     # 云端版靠重做镜像更新，不显示更新框
         if path == "/api/status":
             return self.send_json(self.status())
+        if path == "/api/preview":
+            return self.job_preview(q.get("id", [""])[0], q.get("have", [""])[0])
         if path == "/api/log":
             return self.send_json({"ok": True, "lines": list(TELA.log)[-300:]})
         if path == "/api/agent/next":
@@ -3806,6 +3949,7 @@ class Handler(BaseHTTPRequestHandler):
             "ok": True,
             "tela": {"state": TELA.state, "error": TELA.error, "health": TELA.health, "multi_audio": tela_caps()["multi_audio"], "new": tela_caps()["new"],
                      "caps": {k: v for k, v in tela_caps().items() if k not in ("legacy_flag",)}, "driver": GPU.get("driver") or "",
+                     "preview_on": SETTINGS.get("sample_preview", "on") != "off",
                      "checkpoint": Path(prof[0]).name if prof else "",
                      "loras": [f"{Path(a).stem}:{b}" + (f":{c}" if c else "") for a, b, c in prof[1]] if prof else [],
                      "uptime": round(time.time() - TELA.started_at) if TELA.alive() else 0},
@@ -4359,7 +4503,16 @@ class Handler(BaseHTTPRequestHandler):
             if not (gl == "off" or (gl.isdigit() and 10 <= int(gl) <= 100)):
                 return self.send_json({"ok": False, "error": f"GPU 占用上限的值不对：{body['gpu_limit']}（10~100 或 off）"})
             body["gpu_limit"] = "off" if gl in ("off", "100") else gl
-        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec"):
+        if "ui_zoom" in body and body["ui_zoom"] is not None:
+            z = str(body["ui_zoom"]).strip().lower()
+            try:
+                ok = z == "auto" or 0.5 <= float(z) <= 2
+            except ValueError:
+                ok = False
+            if not ok:
+                return self.send_json({"ok": False, "error": f"界面缩放的值不对：{body['ui_zoom']}（auto 或 0.5~2）"})
+            SETTINGS["ui_zoom"] = z
+        for k in ("tela_exe", "models_dir", "vram_budget", "preload_codecs", "extra_args", "notify", "spark", "crf", "text_encoder", "vae_enc", "vae_dec", "vae_file", "gpu_limit", "text_quant", "spark_reuse", "spectral", "step_cache", "video_codec", "sample_preview"):
             if k in body and body[k] is not None:
                 SETTINGS[k] = body[k]
         save_json(SETTINGS_FILE, SETTINGS)
