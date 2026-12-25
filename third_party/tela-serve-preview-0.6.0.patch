@@ -1,25 +1,3 @@
-From 323e9ff7929782de5a7c73fee2600ef46f258d73 Mon Sep 17 00:00:00 2001
-From: FX-FeiHou <ivever@msn.com>
-Date: Sat, 26 Dec 2026 00:08:53 +0800
-Subject: [PATCH] serve: animated sampling previews over GET
- /v1/videos/{id}/clip
-
-Keeps upstream's still PNG preview at /preview and adds a short silent mp4
-of the newest step's x0 (TAEH3 frames, or a linear latent projection) at
-/clip, whenever the job runs with a preview (serve --preview on, or the
-request's "preview" field). Headers: x-preview-step, x-preview-steps,
-x-preview-kind. 204 before the first step, 404 preview_disabled when the
-backend has no clip capture.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- native/apps/tela/serve.h          | 14 +++++
- native/apps/tela/serve/http.cpp   | 96 ++++++++++++++++++++++++++++++-
- native/apps/tela/serve/internal.h |  9 +++
- native/apps/tela/serve/jobs.cpp   |  8 +++
- native/apps/tela/serve/routes.cpp | 59 +++++++++++++++++++
- 5 files changed, 185 insertions(+), 1 deletion(-)
-
 diff --git a/native/apps/tela/serve.h b/native/apps/tela/serve.h
 index c69b5b7..a4ebafd 100644
 --- a/native/apps/tela/serve.h
@@ -58,7 +36,7 @@ index c69b5b7..a4ebafd 100644
    std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
    std::function<const engine::Family*(std::string_view)> resolve_family;
 diff --git a/native/apps/tela/serve/http.cpp b/native/apps/tela/serve/http.cpp
-index bb1a8e9..03191bb 100644
+index bb1a8e9..7dcb369 100644
 --- a/native/apps/tela/serve/http.cpp
 +++ b/native/apps/tela/serve/http.cpp
 @@ -19,6 +19,7 @@
@@ -79,7 +57,7 @@ index bb1a8e9..03191bb 100644
    if (!on_progress || !*on_progress) return;
    engine::ProgressBand band{};
    if (engine) (void)tela_get_progress_pass(engine, &band.index, &band.count, &band.start, &band.end);
-@@ -154,7 +158,85 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
+@@ -154,7 +158,91 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
    return {0, 0};
  }
  
@@ -94,6 +72,12 @@ index bb1a8e9..03191bb 100644
 +inline constexpr int k_clip_max_side = 512;
 +inline constexpr int k_clip_max_frames = 48;
 +
++// H.264 4:2:0 needs even sides: a 16:9 frame fitted to 512 wide comes out 287 high and the encoder refuses it.
++std::pair<int, int> fit_clip_pixels(int w, int h) {
++  const auto [ow, oh] = fit_preview_pixels(w, h, k_clip_max_side);
++  return {std::max(2, ow & ~1), std::max(2, oh & ~1)};
++}
++
 +// Copies the step's x0 preview out of the engine: the TAEH3 frames when the engine decoded them, else a linear
 +// projection of the denoised latent (no extra model needed). Never throws: a preview must not fail a render.
 +void capture_clip(ClipStore& store, const std::string& key, const tela_engine* eng, const tela_progress_event& ev) noexcept {
@@ -105,7 +89,7 @@ index bb1a8e9..03191bb 100644
 +    float fps = 0.f;
 +    const int channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
 +    if (eng && tela_get_preview_frames(eng, &rgb, &count, &w, &h, &fps) == 0 && rgb && count > 0 && w > 0 && h > 0) {
-+      const auto [ow, oh] = fit_preview_pixels(w, h, k_clip_max_side);
++      const auto [ow, oh] = fit_clip_pixels(w, h);
 +      const int n = std::min(count, k_clip_max_frames);
 +      const std::size_t src_stride = std::size_t(w) * h * 3, dst_stride = std::size_t(ow) * oh * 3;
 +      clip.rgb.resize(dst_stride * n);
@@ -134,7 +118,7 @@ index bb1a8e9..03191bb 100644
 +        std::memcpy(host.data(), ev.denoised, floats * sizeof(float));
 +      }
 +      const int ref_w = ev.width > 0 ? ev.width : lw * 4, ref_h = ev.height > 0 ? ev.height : lh * 4;
-+      const auto [ow, oh] = fit_preview_pixels(ref_w, ref_h, k_clip_max_side);
++      const auto [ow, oh] = fit_clip_pixels(ref_w, ref_h);
 +      const int n = std::min(t, k_clip_max_frames);
 +      std::vector<float> frame(std::size_t(channels) * hw);
 +      std::vector<std::uint8_t> small(hw * 3);
@@ -165,7 +149,7 @@ index bb1a8e9..03191bb 100644
    tela_engine* engine = nullptr;
    std::atomic<tela_engine*> live_engine{nullptr};
    std::atomic<bool> vram_resident{false};
-@@ -330,7 +412,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
+@@ -330,7 +418,14 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
      std::unique_ptr<ServePreviewCapture> preview_capture;
      if (preview_enabled) preview_capture = std::make_unique<ServePreviewCapture>(on_preview);
      ProgressRelay rctx{on_progress ? &on_progress : nullptr, st.engine, 0, preview_capture.get()};
@@ -181,7 +165,7 @@ index bb1a8e9..03191bb 100644
      struct Detach {
        tela_engine* eng;
        ServePreviewCapture* cap;
-@@ -601,6 +690,11 @@ int serve(const ServeConfig& cfg) {
+@@ -601,6 +696,11 @@ int serve(const ServeConfig& cfg) {
    backend.render_with_preview = [&](const RenderSpec& job, const ProgressFn& on_progress, const PreviewFn& on_preview) {
      return execute_render(st, job, on_progress, on_preview);
    };
@@ -329,6 +313,3 @@ index d0c5bb2..e90be53 100644
    if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
      const std::string id(*id_sv);
      const auto lookup = s.get_video_preview(id);
--- 
-2.56.0.windows.2
-
