@@ -2,11 +2,11 @@
 # 小肥猴 H3-tela Studio 云端安装：在千里云 / 晨羽云这类 Linux GPU 容器里做镜像时跑一次。
 # 装 Linux 版 tela（按显卡驱动选 cu134 / cu128）、ffmpeg、人脸白模要用的 numpy + onnxruntime-gpu。
 # 用法：bash tools/cloud/install.sh            （在 Studio 程序文件夹里跑）
-#       TELA_VERSION=v0.5.24 bash tools/cloud/install.sh   （指定 tela 版本）
+#       TELA_VERSION=v0.6.0 bash tools/cloud/install.sh   （指定 tela 版本）
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 HOME_DIR=$(pwd)
-VER=${TELA_VERSION:-v0.5.24}
+VER=${TELA_VERSION:-v0.6.0}
 
 # CUDA 13 版要 R580 以上的驱动，旧驱动用 CUDA 12.8 版
 DRV=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 | cut -d. -f1 || true)

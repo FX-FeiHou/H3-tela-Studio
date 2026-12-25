@@ -51,7 +51,8 @@ AI 控制（MCP）
 
 文件夹说明
   models\\    模型（自己放）
-  webui\\     程序和你的数据：inputs 素材、outputs 成片、data 设置和历史
+  output\\    生成的图片和视频，按日期分文件夹：output\\2026-12-23\\20261223_080533_0001.mp4
+  webui\\     程序和你的数据：inputs 素材、data 设置和历史
   bin\\       tela 引擎
   python\\    自带的 Python，不用另装
   ffmpeg\\    自带的 ffmpeg，截取视频、截帧用

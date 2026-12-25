@@ -7,6 +7,7 @@ tools/private/
 webui/data/
 webui/inputs/
 webui/outputs/
+/output/
 webui/cache/
 webui/_backup/
 webui/mockup/

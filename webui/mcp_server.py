@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """小肥猴 H3-tela Studio 的 MCP 接口：让支持 MCP 的 AI（Claude、Cursor、Codex 等）直接控制这个软件。
 
-用法（stdio）：用软件自带的 Python 运行
+用法一（stdio）：用软件自带的 Python 运行
     <程序目录>\\python\\python.exe <程序目录>\\webui\\mcp_server.py
+用法二（HTTP，给只能填网址的 AI 客户端）：软件开着时连 http://127.0.0.1:<端口>/mcp（Streamable HTTP，JSON 应答）
 它通过本机的 http://127.0.0.1:<端口>（设置里的 webui_port，默认 8770）和软件通话。
 - 读写设置、素材库、历史、任务、引擎、缓存：直接走后台接口，不需要界面
 - 生成参数、素材格、分镜 md、提交生成：交给打开着的软件界面执行，和界面上看到的是同一份参数
@@ -23,9 +24,13 @@ ROOT = HERE.parent
 VERSION = "1.0.0"
 TABS = ["ref", "fl", "t2v", "img"]
 _OP = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # 本机通话，不走系统代理
+BASE = None        # 后台自己挂 /mcp 时直接指定地址和登录 cookie（设了访问密码时要带）
+COOKIE = None
 
 
 def base_url():
+    if BASE:
+        return BASE
     if os.environ.get("H3TELA_URL"):
         return os.environ["H3TELA_URL"].rstrip("/")
     port = 8770
@@ -43,6 +48,8 @@ class AppError(Exception):
 def http(method, path, body=None, raw=None, headers=None, timeout=60):
     url = base_url() + path
     h = dict(headers or {})
+    if COOKIE:
+        h["Cookie"] = COOKIE
     data = None
     if raw is not None:
         data = raw
@@ -405,6 +412,8 @@ def handle(m):
         return {"tools": TOOLS}
     if method == "tools/call":
         name, args = params.get("name"), params.get("arguments") or {}
+        if name == "launch_app" and BASE:
+            return {"content": [{"type": "text", "text": json.dumps({"running": True, "note": "软件已经开着（你正通过它的 HTTP 接口连着）"}, ensure_ascii=False)}]}
         try:
             out = call(name, args)
             return {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}]}
@@ -417,6 +426,19 @@ def handle(m):
     raise LookupError(method)
 
 
+def respond(m):
+    """一条 JSON-RPC 消息 → 应答（通知返回 None）。stdio 和 HTTP 共用。"""
+    if not isinstance(m, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    try:
+        res = handle(m)
+        return {"jsonrpc": "2.0", "id": m["id"], "result": res} if m.get("id") is not None else None
+    except LookupError:
+        return {"jsonrpc": "2.0", "id": m.get("id"), "error": {"code": -32601, "message": f"Method not found: {m.get('method')}"}}
+    except Exception as e:
+        return {"jsonrpc": "2.0", "id": m.get("id"), "error": {"code": -32603, "message": str(e)}}
+
+
 def main():
     for line in sys.stdin.buffer:
         line = line.strip()
@@ -427,14 +449,9 @@ def main():
         except Exception:
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
-        try:
-            res = handle(m)
-            if m.get("id") is not None:
-                send({"jsonrpc": "2.0", "id": m["id"], "result": res})
-        except LookupError:
-            send({"jsonrpc": "2.0", "id": m.get("id"), "error": {"code": -32601, "message": f"Method not found: {m.get('method')}"}})
-        except Exception as e:
-            send({"jsonrpc": "2.0", "id": m.get("id"), "error": {"code": -32603, "message": str(e)}})
+        r = respond(m)
+        if r is not None:
+            send(r)
 
 
 if __name__ == "__main__":
