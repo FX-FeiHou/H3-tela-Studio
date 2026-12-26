@@ -4548,7 +4548,7 @@ class Handler(BaseHTTPRequestHandler):
             run(["ffmpeg", "-y", "-v", "error", "-ss", ss, "-i", str(src), "-frames:v", "1", str(out)])
         if not out.exists():
             return self.send_json({"ok": False, "error": "截帧失败"}, 500)
-        label = {"first": "首帧", "last": "末帧"}.get(at, f"{float(at):.1f}s")
+        label = {"first": "首帧", "last": "末帧"}.get(at) or f"{float(at):.1f}s"      # get 的默认值会先算，float("last") 会报错
         return self.send_json({"ok": True, **register_input(out, f"{label} · {src.name}", "image", origin="frame")})
 
     def post_api_serve_start(self):
