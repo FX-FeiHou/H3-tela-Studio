@@ -181,6 +181,9 @@ _TABLE = [
     (r"unsupported (?:--ref|image) extension '([^']*)", _ext),
     (r"ImageDecoder::decode|cannot read the file|picture dimensions must be positive|needs RGB pixels",
      "有一张图片读不出来：文件可能坏了，或者是特殊格式。用看图软件另存为 png 或 jpg 再放进来。"),
+    # tela 0.6.0 出片后接 RelayVSR 时交接帧数算成 0（Studio 2.8 的内核已修）；不是用户填的数字有问题
+    (r"checked_rgb_bytes: dimensions must be positive",
+     "tela 处理画面时拿到了 0 帧或 0 尺寸，多半是在「出片后超分」这一步（RelayVSR）。请把工作台更新到最新版；暂时可以先关掉出片后超分出片，再用历史栏底部「超分视频」单独超分。"),
     (r"inputs: the (guide|sheet) is missing or empty",
      "参考视频或参考图是空的、读不出来。把素材重新放一次；视频请用普通的 mp4。"),
     (r"the prompt is (missing|required)|--prompt is missing", "提示词是空的。先写提示词再生成。"),

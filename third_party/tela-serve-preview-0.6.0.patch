@@ -313,3 +313,19 @@ index d0c5bb2..e90be53 100644
    if (const auto id_sv = single_segment_between(p, "/v1/videos/", "/preview")) {
      const std::string id(*id_sv);
      const auto lookup = s.get_video_preview(id);
+diff --git a/native/src/engine/engine.cpp b/native/src/engine/engine.cpp
+index 3f68b60..572b362 100644
+--- a/native/src/engine/engine.cpp
++++ b/native/src/engine/engine.cpp
+@@ -718,8 +718,10 @@ void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, te
+     StageTransfer xfer;
+     if (stage1_spill_sink && base.streamed_output && stage1_spill_sink->is_finished()) {
+       xfer.spill_session = stage1_spill_sink->session();
+-      xfer.spilled_ranges = std::move(stage1_spill_sink->ranges());
++      // frame_count() is ranges().size(): read it before the ranges are moved out, or it is 0 and the
++      // upscaler stage fails with "checked_rgb_bytes: dimensions must be positive" (RelayVSR after any render).
+       xfer.frame_count = stage1_spill_sink->frame_count();
++      xfer.spilled_ranges = std::move(stage1_spill_sink->ranges());
+       xfer.width = stage1_spill_sink->width(), xfer.height = stage1_spill_sink->height();
+       xfer.fps = base.fps > 0.f ? base.fps : float(stage1_spill_sink->fps());
+       xfer.audio = !base.audio.empty() ? std::move(base.audio) : std::move(stage1_spill_sink->audio());
