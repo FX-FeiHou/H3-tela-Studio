@@ -4123,8 +4123,13 @@ class Handler(BaseHTTPRequestHandler):
                     if r.status == 200 and hdr["step"] != have:
                         data = r.read()
             except urllib.error.HTTPError as e:
-                if e.code == 404 and b"preview_disabled" in e.read():
+                body = e.read()
+                if e.code == 404 and b"preview_disabled" in body:
                     return self.send_json({"ok": False, "error": "tela 没开采样预览"}, 404)
+                if e.code >= 500 and cur.get("_pv_err") != e.code:      # 每个任务只记一次，不刷屏
+                    cur["_pv_err"] = e.code
+                    msg = body.decode("utf-8", "replace").strip()[:300]
+                    log(f"采样预览出错（tela 返回 {e.code}）：{msg}。这一条只影响预览，成片照常生成", "预览")
             except (urllib.error.URLError, OSError):
                 pass
         if not data:
