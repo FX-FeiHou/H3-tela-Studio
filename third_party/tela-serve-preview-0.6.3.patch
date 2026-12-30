@@ -1,0 +1,422 @@
+From 84ab2a73bf6d64a4f81b94fb66c2e91913bd6337 Mon Sep 17 00:00:00 2001
+From: FX-FeiHou <feihou@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:34:12 +0800
+Subject: [PATCH] serve: animated mp4 sampling preview at GET
+ /v1/videos/{id}/clip (Server v2 port)
+
+---
+ native/apps/tela/serve_cuda.cpp | 130 +++++++++++++++++++++++++++++++-
+ native/apps/tela/serve_cuda.h   |  23 ++++++
+ native/src/serve/http.cpp       |   3 +
+ native/src/serve/http.h         |   1 +
+ native/src/serve/router.h       |  10 +++
+ native/src/serve/routes.h       |  11 +++
+ native/src/serve/videos.cpp     |  32 ++++++++
+ 7 files changed, 209 insertions(+), 1 deletion(-)
+
+diff --git a/native/apps/tela/serve_cuda.cpp b/native/apps/tela/serve_cuda.cpp
+index 2688e31..c990e44 100644
+--- a/native/apps/tela/serve_cuda.cpp
++++ b/native/apps/tela/serve_cuda.cpp
+@@ -17,8 +17,11 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <format>
++#include <fstream>
++#include <iterator>
+ #include <memory>
+ #include <optional>
++#include <random>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+@@ -106,6 +109,75 @@ serve::ResidencyInfo to_serve_residency(const engine::ResidencyStatus& rs) noexc
+   };
+ }
+ 
++inline constexpr int k_clip_max_side = 512;
++inline constexpr int k_clip_max_frames = 48;
++
++// H.264 4:2:0 needs even sides: a 16:9 frame fitted to 512 wide comes out 287 high and the encoder refuses it.
++std::pair<int, int> fit_clip_pixels(int w, int h) {
++  const auto [ow, oh] = fit_preview_pixels(w, h, k_clip_max_side);
++  return {std::max(2, ow & ~1), std::max(2, oh & ~1)};
++}
++
++// Copies the step's x0 preview out of the engine: the TAEH3 frames when the engine decoded them, else a linear
++// projection of the denoised latent (no extra model needed). Returns false when there is nothing to show.
++bool capture_clip(PreviewClip& clip, const tela_engine* eng, const tela_progress_event& ev) {
++  clip.step = ev.step + 1, clip.steps = ev.steps;
++  const std::uint8_t* rgb = nullptr;
++  int count = 0, w = 0, h = 0;
++  float fps = 0.f;
++  const int channels = ev.latent_channels > 0 ? ev.latent_channels : k_latent_rgb_channels;
++  if (eng && tela_get_preview_frames(eng, &rgb, &count, &w, &h, &fps) == 0 && rgb && count > 0 && w > 0 && h > 0) {
++    const auto [ow, oh] = fit_clip_pixels(w, h);
++    const int n = std::min(count, k_clip_max_frames);
++    const std::size_t src_stride = std::size_t(w) * h * 3, dst_stride = std::size_t(ow) * oh * 3;
++    clip.rgb.resize(dst_stride * n);
++    for (int i = 0; i < n; ++i) {
++      const int src_i = n == 1 ? 0 : int(std::lround(double(i) * (count - 1) / (n - 1)));
++      if (ow == w && oh == h)
++        std::memcpy(clip.rgb.data() + dst_stride * i, rgb + src_stride * std::size_t(src_i), dst_stride);
++      else
++        downsample_rgb_box(rgb + src_stride * std::size_t(src_i), w, h, clip.rgb.data() + dst_stride * i, ow, oh);
++    }
++    const double clip_s = fps > 0.f ? double(count) / fps : 0.0;
++    clip.frames = n, clip.width = ow, clip.height = oh, clip.is_neural = true;
++    clip.fps = clip_s > 0.0 ? double(n) / clip_s : 6.0;
++    return true;
++  }
++  if (!(ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0 && channels == k_latent_rgb_channels))
++    return false;
++  const int t = ev.video_t, lh = ev.video_h, lw = ev.video_w;
++  const std::size_t hw = std::size_t(lh) * lw, floats = std::size_t(channels) * t * hw;
++  std::vector<float> host(floats);
++  if (ev.is_device) {
++    auto stream = static_cast<cudaStream_t>(ev.cuda_stream);
++    if (cudaMemcpyAsync(host.data(), ev.denoised, floats * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
++        cudaStreamSynchronize(stream) != cudaSuccess) {
++      (void)cudaGetLastError();
++      return false;
++    }
++  } else {
++    std::memcpy(host.data(), ev.denoised, floats * sizeof(float));
++  }
++  const int ref_w = ev.width > 0 ? ev.width : lw * 4, ref_h = ev.height > 0 ? ev.height : lh * 4;
++  const auto [ow, oh] = fit_clip_pixels(ref_w, ref_h);
++  const int n = std::min(t, k_clip_max_frames);
++  std::vector<float> frame(std::size_t(channels) * hw);
++  std::vector<std::uint8_t> small(hw * 3);
++  const std::size_t dst_stride = std::size_t(ow) * oh * 3;
++  clip.rgb.resize(dst_stride * n);
++  for (int i = 0; i < n; ++i) {
++    const int fi = n == 1 ? 0 : int(std::lround(double(i) * (t - 1) / (n - 1)));
++    for (int c = 0; c < channels; ++c)
++      std::memcpy(frame.data() + std::size_t(c) * hw, host.data() + (std::size_t(c) * t + fi) * hw, hw * sizeof(float));
++    if (!project_latent_rgb(frame.data(), channels, lh, lw, small.data())) return false;
++    resize_rgb(small.data(), lw, lh, clip.rgb.data() + dst_stride * i, ow, oh);
++  }
++  const double clip_s = ev.frames > 0 ? double(ev.frames) / 24.0 : 0.0;
++  clip.frames = n, clip.width = ow, clip.height = oh, clip.is_neural = false;
++  clip.fps = clip_s > 0.0 ? double(n) / clip_s : 6.0;
++  return true;
++}
++
+ }  // namespace
+ 
+ ServePreviewCapture::SlotBuf::~SlotBuf() noexcept {
+@@ -502,6 +574,12 @@ void ProgressRelay::on_event(const tela_progress_event* ev) {
+     } catch (...) {
+     }
+   }
++  if (clip_capture && ev->stage == TELA_STAGE_STEP_X0) {
++    try {
++      clip_capture(*ev);
++    } catch (...) {
++    }
++  }
+   if (!on_progress || !*on_progress) return;
+   engine::ProgressBand band{};
+   if (engine != nullptr) {
+@@ -693,6 +771,8 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
+                                               const serve::RenderContext& ctx) {
+   const fetch::ScopedOffline no_remote_fetch;
+   const auto t0 = std::chrono::steady_clock::now();
++  reset_clip();  // never show the previous job's preview
++  const ScopeGuard clip_done{[this] { reset_clip(); }};
+   if (output_needs_ffmpeg(parse::path_from_utf8(job.out))) {
+     engine::require_media_tool("ffmpeg", "the served output " + job.out);
+   }
+@@ -877,7 +957,16 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
+     }
+     ProgressRelay rctx{ctx.on_progress ? &ctx.on_progress : nullptr, eng_, 0, preview_capture.get(),
+                        ctx.cancel, ctx.run_epoch};
+-    if (ctx.on_progress || preview_capture || ctx.cancel != nullptr) {
++    if (preview_enabled && !is_image_out) {
++      rctx.clip_capture = [this](const tela_progress_event& ev) {
++        PreviewClip clip;
++        if (!capture_clip(clip, eng_, ev)) return;
++        std::lock_guard lk(clip_mu_);
++        clip.version = ++clip_version_;
++        clip_ = std::move(clip);
++      };
++    }
++    if (ctx.on_progress || preview_capture || rctx.clip_capture || ctx.cancel != nullptr) {
+       tela_set_progress(eng_, &ProgressRelay::callback, &rctx);
+     }
+     const ScopeGuard detach{[&] {
+@@ -987,7 +1076,46 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
+   backend.render = [this](const RenderSpec& job, const serve::RenderContext& ctx) {
+     return execute_render(job, ctx);
+   };
++  backend.preview_clip = [this] { return preview_clip_mp4(); };
+   return backend;
+ }
+ 
++void CudaServeRuntime::reset_clip() noexcept {
++  std::lock_guard lk(clip_mu_);
++  clip_ = {};
++}
++
++// Encodes the newest clip to a small mp4 once per new step; later requests for the same step reuse it.
++std::optional<serve::PreviewClipMp4> CudaServeRuntime::preview_clip_mp4() {
++  std::lock_guard elk(clip_enc_mu_);
++  PreviewClip clip;
++  {
++    std::lock_guard lk(clip_mu_);
++    if (clip_.frames <= 0) return std::nullopt;
++    if (clip_.version == clip_mp4_version_ && clip_mp4_.mp4) return clip_mp4_;
++    clip = clip_;
++  }
++  const fs::path tmp = fs::temp_directory_path() /
++                       std::format("tela-clip-{:08x}-{}.mp4", std::random_device{}(), clip.version);
++  tela_outputs o{};
++  o.frames = clip.rgb.data(), o.frame_count = clip.frames, o.width = clip.width, o.height = clip.height;
++  engine::VideoEncodeOptions enc{};
++  enc.crf = 26, enc.preset = "veryfast";
++  std::string bytes;
++  {
++    const ScopeGuard rm{[&] {
++      std::error_code ec;
++      fs::remove(tmp, ec);
++    }};
++    engine::write_clip(o, tmp, enc, std::clamp(clip.fps, 1.0, 24.0));
++    std::ifstream f(tmp, std::ios::binary);
++    bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
++  }
++  if (bytes.empty()) throw std::runtime_error("clip preview: encoding produced no data");
++  clip_mp4_version_ = clip.version;
++  clip_mp4_ = serve::PreviewClipMp4{std::make_shared<const std::string>(std::move(bytes)), clip.step, clip.steps,
++                                    clip.is_neural};
++  return clip_mp4_;
++}
++
+ }  // namespace tela::cli
+diff --git a/native/apps/tela/serve_cuda.h b/native/apps/tela/serve_cuda.h
+index a2d5bd5..1731444 100644
+--- a/native/apps/tela/serve_cuda.h
++++ b/native/apps/tela/serve_cuda.h
+@@ -15,7 +15,9 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <memory>
++#include <optional>
+ #include <mutex>
+ #include <span>
+ #include <string>
+@@ -26,6 +28,16 @@ namespace tela::cli {
+ 
+ inline constexpr int k_serve_preview_max_edge = 512;
+ 
++// The newest animated sampling preview of the running render (RGB24 [frames, height, width]).
++struct PreviewClip {
++  std::vector<std::uint8_t> rgb;
++  int frames = 0, width = 0, height = 0;
++  double fps = 0.0;
++  int step = 0, steps = 0;
++  bool is_neural = false;  // true: TAEH3 decode; false: linear latent projection
++  std::uint64_t version = 0;
++};
++
+ class ServePreviewCapture {
+  public:
+   explicit ServePreviewCapture(serve::PreviewFn on_preview, int max_edge = k_serve_preview_max_edge,
+@@ -108,6 +120,8 @@ struct ProgressRelay {
+   ServePreviewCapture* preview_capture = nullptr;
+   serve::CancelState* cancel = nullptr;
+   std::uint64_t run_epoch = 0;
++  // Animated clip capture (GET /v1/videos/{id}/clip); runs on the render thread at each TELA_STAGE_STEP_X0.
++  std::function<void(const tela_progress_event&)> clip_capture;
+ 
+   int map_event(const tela_progress_event& ev, const engine::ProgressBand& band) const noexcept;
+   void on_event(const tela_progress_event* ev);
+@@ -134,6 +148,8 @@ class CudaServeRuntime {
+   void probe_start_free_startup();
+   RenderResult execute_render(const RenderSpec& job, const serve::RenderContext& ctx);
+   void cancel_active_engine() noexcept;
++  void reset_clip() noexcept;
++  std::optional<serve::PreviewClipMp4> preview_clip_mp4();
+ 
+   ServeConfig cfg_;
+   ServeOptionConfig policy_;
+@@ -150,6 +166,13 @@ class CudaServeRuntime {
+   tela_engine* eng_ = nullptr;
+   std::vector<std::string> last_options_;
+   std::atomic<bool> vram_resident_{false};
++
++  std::mutex clip_mu_;  // guards clip_ (written on the render thread, read by GET /clip)
++  PreviewClip clip_;
++  std::uint64_t clip_version_ = 0;
++  std::mutex clip_enc_mu_;  // guards the encoded mp4 cache below
++  std::uint64_t clip_mp4_version_ = 0;
++  serve::PreviewClipMp4 clip_mp4_;
+ };
+ 
+ }  // namespace tela::cli
+diff --git a/native/src/serve/http.cpp b/native/src/serve/http.cpp
+index 30041d9..86044e1 100644
+--- a/native/src/serve/http.cpp
++++ b/native/src/serve/http.cpp
+@@ -449,6 +449,9 @@ void Server::on_async(HttpRequest req, AsyncResponseHandle handle) {
+             case RouteId::videos_events:
+                 on_videos_events(req, route.param, handle, req_id, t0);
+                 return;
++            case RouteId::videos_clip:
++                finish_async(req, handle, route.id, on_videos_clip(route.param), req_id, t0);
++                return;
+             case RouteId::videos_delete:
+                 finish_async(req, handle, route.id, on_videos_delete(route.param), req_id, t0);
+                 return;
+diff --git a/native/src/serve/http.h b/native/src/serve/http.h
+index 3b03826..2c264b6 100644
+--- a/native/src/serve/http.h
++++ b/native/src/serve/http.h
+@@ -134,6 +134,7 @@ class Server final : public HttpRoutes {
+                            AsyncResponseHandle handle, std::string_view req_id,
+                            Clock::SteadyPoint t0);
+     HttpResponse on_videos_preview(std::string_view video_id);
++    HttpResponse on_videos_clip(std::string_view video_id);
+     void on_videos_events(const HttpRequest& req, std::string_view video_id,
+                           AsyncResponseHandle handle, std::string_view req_id,
+                           Clock::SteadyPoint t0);
+diff --git a/native/src/serve/router.h b/native/src/serve/router.h
+index 20abbb0..400b347 100644
+--- a/native/src/serve/router.h
++++ b/native/src/serve/router.h
+@@ -309,6 +309,14 @@ struct LegacyRenderResult {
+     bool cache_hit = false;
+ };
+ 
++// Newest animated sampling preview (small silent mp4) of the running video job: GET /v1/videos/{id}/clip.
++struct PreviewClipMp4 {
++    std::shared_ptr<const std::string> mp4;
++    int step = 0;
++    int steps = 0;
++    bool neural = false;  // true: TAEH3 decode; false: linear latent projection
++};
++
+ using ProgressFn = std::function<void(int progress_pct)>;
+ using PreviewFn = std::function<void(PreviewFrame frame)>;
+ 
+@@ -344,6 +352,8 @@ struct RenderBackend {
+     std::function<VramInfo()> vram_info;
+     std::function<VramInfo()> free_vram;
+     std::function<void()> cancel_hook;
++    // Empty when the build has no clip previews; nullopt while no step of the current render has finished.
++    std::function<std::optional<PreviewClipMp4>()> preview_clip;
+     std::function<cli::RenderResult(const cli::RenderSpec&, const RenderContext&)> render;
+     std::function<ImageRenderResult(const ImageRenderRequest&, const RenderContext&)> render_image;
+     std::function<VideoRenderResult(const VideoRenderRequest&, const RenderContext&)> render_video;
+diff --git a/native/src/serve/routes.h b/native/src/serve/routes.h
+index 16bfee2..7a45f87 100644
+--- a/native/src/serve/routes.h
++++ b/native/src/serve/routes.h
+@@ -28,6 +28,7 @@ enum class RouteId : std::uint8_t {
+     videos_get,
+     videos_content,
+     videos_preview,
++    videos_clip,
+     videos_events,
+     videos_delete,
+     legacy_render,
+@@ -57,6 +58,7 @@ constexpr std::string_view name_of(RouteId id) noexcept {
+         case RouteId::videos_get: return "videos_get";
+         case RouteId::videos_content: return "videos_content";
+         case RouteId::videos_preview: return "videos_preview";
++        case RouteId::videos_clip: return "videos_clip";
+         case RouteId::videos_events: return "videos_events";
+         case RouteId::videos_delete: return "videos_delete";
+         case RouteId::legacy_render: return "legacy_render";
+@@ -121,6 +123,11 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
+             !id.empty()) {
+             return {RouteId::videos_preview, id};
+         }
++        if (const std::string_view id =
++                detail::route_single_segment_between(path, "/v1/videos/", "/clip");
++            !id.empty()) {
++            return {RouteId::videos_clip, id};
++        }
+         if (const std::string_view id =
+                 detail::route_single_segment_between(path, "/v1/videos/", "/events");
+             !id.empty()) {
+@@ -177,6 +184,7 @@ constexpr bool is_fast_route(RouteId id) noexcept {
+         case RouteId::videos_create:
+         case RouteId::videos_remix:
+         case RouteId::videos_content:
++        case RouteId::videos_clip:
+         case RouteId::videos_events:
+         case RouteId::videos_delete:
+         case RouteId::legacy_render:
+@@ -200,6 +208,7 @@ constexpr bool requires_auth(RouteId id) noexcept {
+         case RouteId::videos_get:
+         case RouteId::videos_content:
+         case RouteId::videos_preview:
++        case RouteId::videos_clip:
+         case RouteId::videos_events:
+         case RouteId::videos_delete:
+         case RouteId::legacy_render:
+@@ -238,6 +247,7 @@ constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_by
+         case RouteId::videos_get:
+         case RouteId::videos_content:
+         case RouteId::videos_preview:
++        case RouteId::videos_clip:
+         case RouteId::videos_events:
+         case RouteId::videos_delete:
+             return k_control_max_body_bytes;
+@@ -253,6 +263,7 @@ constexpr std::string_view allowed_methods_for_path(std::string_view path,
+         !detail::route_single_segment_between(path, "/v1/images/", "/content").empty() ||
+         !detail::route_single_segment_between(path, "/v1/videos/", "/content").empty() ||
+         !detail::route_single_segment_between(path, "/v1/videos/", "/preview").empty() ||
++        !detail::route_single_segment_between(path, "/v1/videos/", "/clip").empty() ||
+         !detail::route_single_segment_between(path, "/v1/videos/", "/events").empty()) {
+         return "GET";
+     }
+diff --git a/native/src/serve/videos.cpp b/native/src/serve/videos.cpp
+index 0d6a227..0935cfb 100644
+--- a/native/src/serve/videos.cpp
++++ b/native/src/serve/videos.cpp
+@@ -468,6 +468,38 @@ HttpResponse Server::on_videos_preview(std::string_view video_id) {
+     return res;
+ }
+ 
++// Newest animated sampling preview of a running job as a small silent mp4. 404 preview_disabled: this build has
++// no clip previews; 204: the job is not running or no step has finished yet (the job may also have been started
++// without a preview: tela serve --preview on, or "preview" in the request).
++// Headers: x-preview-step, x-preview-steps, x-preview-kind (neural|linear).
++HttpResponse Server::on_videos_clip(std::string_view video_id) {
++    const std::optional<JobSnapshot> snap = jobs_.get(video_id);
++    if (!snap.has_value()) {
++        return fail(404, "video job not found: " + std::string(video_id), {}, std::nullopt, "id");
++    }
++    const RenderBackend& be = router_.backend();
++    if (!be.preview_clip) {
++        return fail(404, "sampling previews are off; start tela serve with --preview on", {},
++                    "preview_disabled", "id");
++    }
++    HttpResponse res;
++    res.set_header("Cache-Control", "no-store");
++    std::optional<PreviewClipMp4> clip;
++    if (snap->status == JobStatus::in_progress) clip = be.preview_clip();
++    if (!clip || !clip->mp4 || clip->mp4->empty()) {
++        res.status = 204;
++        res.content_type.clear();
++        return res;
++    }
++    res.status = 200;
++    res.content_type = "video/mp4";
++    res.body = *clip->mp4;
++    res.set_header("x-preview-step", std::to_string(clip->step));
++    res.set_header("x-preview-steps", std::to_string(clip->steps));
++    res.set_header("x-preview-kind", clip->neural ? "neural" : "linear");
++    return res;
++}
++
+ void Server::on_videos_events(const HttpRequest& req, std::string_view video_id,
+                               AsyncResponseHandle handle, std::string_view req_id,
+                               Clock::SteadyPoint t0) {
+-- 
+2.56.0.windows.2
+

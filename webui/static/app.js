@@ -389,6 +389,7 @@ const CTRL_SLOT = { key: 'control', label: 'ControlNet 控制素材', kind: 'ima
 const cap = k => !!(STATUS.tela && STATUS.tela.caps && STATUS.tela.caps[k]);
 // 任意步数的 sigma 表：和预设步数相同就用预设那张，否则按 shift 公式均匀生成（和 stepKnots 一样的规则）
 function knotsForN(n, t = tab) {
+  const cs = customSig(t); if (cs && cs.list && cs.list.length - 1 === n) return cs.knots;
   const base = knotsOf(t);
   if (base && base.split(',').length - 1 === n) return base;
   const sh = n <= 12 ? 6 : 3;
@@ -494,7 +495,7 @@ const DEF = tab => {
     ratio: t.image ? '3:4' : (t.ratioAuto ? 'auto' : '16:9'), tier: 4, side: 736, sec: 3, frames: 73,
     seed: 42, seedLock: false, audio: t.audio ? t.audio[0][0] : null, count: 1,
     winOn: false, winFrames: 141, winOverlap: 39, sampler: '', steps: '', cfg: '', autoFill: true,
-    shiftV: '', shiftA: '', refSize: '', dials: [], audioWin: { on: false, s: 0, e: '' },
+    shiftV: '', shiftA: '', sigOn: false, sigmas: '', refSize: '', dials: [], audioWin: { on: false, s: 0, e: '' },
     up: { mode: '', file: '', scale: 1.5, lmode: 'split', s1: '', s2: 1, split: '', denoise: 0.55, pixel: 'relayvsr', detail: '', chain: false, interval: '', cfix: 'lab', tile: 0 },
     cn: { on: false, file: '', strength: 1, start: 0, end: 1, src: 'edges' },
     ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
@@ -611,9 +612,21 @@ function setPika(on, t = tab) {
 }
 // 预设自己的步数（没有 knots 的“tela 默认”是 tela 自带的 6 步）
 const autoSteps = (t = tab) => { const k = knotsOf(t); return k ? k.split(',').length - 1 : (presetOf(t).steps || 6); };
-const stepsOf = (t = tab) => ST[t].steps !== '' && +ST[t].steps > 0 ? +ST[t].steps : autoSteps(t);
+const stepsOf = (t = tab) => { const cs = customSig(t); if (cs && cs.list) return cs.list.length - 1; return ST[t].steps !== '' && +ST[t].steps > 0 ? +ST[t].steps : autoSteps(t); };
+// 自定义 sigma：从 1 降到 0 的一串数。逗号、空格、换行隔开都行，也认 ComfyUI 打印出来的 [..] / tensor([..])
+const fmtKnot = v => v === 1 ? '1.0' : v === 0 ? '0.0' : String(v);
+function parseSigmas(txt) {
+  const a = String(txt || '').replace(/tensor|device=\S+|dtype=\S+/gi, ' ').replace(/[\[\]()（）]/g, ' ').split(/[\s,，;；]+/).filter(Boolean).map(Number);
+  if (a.length < 2) return { err: '至少要填两个数，例如 1.0, 0.5, 0.0' };
+  if (a.some(x => !Number.isFinite(x))) return { err: '只能填数字，用逗号隔开' };
+  if (a[0] > 1 || a[a.length - 1] < 0) return { err: '每个数都要在 0 到 1 之间' };
+  for (let i = 1; i < a.length; i++) if (!(a[i] < a[i - 1])) return { err: `要从大到小排：第 ${i + 1} 个数 ${a[i]} 没有比前一个 ${a[i - 1]} 小` };
+  return { list: a, knots: a.map(fmtKnot).join(',') };
+}
+const customSig = (t = tab) => ST[t].sigOn ? parseSigmas(ST[t].sigmas) : null;
 // 手动步数对应的 sigma 表：和预设步数相同就用预设那张；否则按 shift 公式均匀生成（12 步以内 shift 6，更多步 shift 3，和 8 步 / 25 步两张预设表一致）
 function stepKnots(t = tab) {
+  const cs = customSig(t); if (cs && cs.knots) return cs.knots;
   const base = knotsOf(t), st = ST[t];
   if (st.steps === '' || !(+st.steps > 0)) return base;
   const n = Math.round(+st.steps);
@@ -1097,7 +1110,7 @@ function renderComposerBar() {
   const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio === 'custom' ? customWH(s).join('×') : s.ratio;
   const pic = s.ratio === 'custom' ? `<b>${ratio}</b>${t.image ? (s.count > 1 ? `<i></i>${s.count} 张` : '') : (g && !mdP ? '' : `<i></i>${secs(durS)}`)}` : t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
-  const extra = (t.window && s.winOn) || s.sampler || s.steps !== '' || s.cfg !== '';
+  const extra = (t.window && s.winOn) || s.sampler || s.steps !== '' || s.cfg !== '' || s.sigOn;
   const pill = (k, icn, html, cls = '') => `<button class="pill ${cls} ${sheetKey === k ? 'on' : ''}" data-sheet="${k}">${ic(icn, 's')}<span>${html}</span></button>`;
   $('#compBar').innerHTML = `<div class="tools">` +
     tk.map(x => { const pi = tab === 'ref' && /^Picture (\d+)$/.exec(x), lk = pi && lookOf(+pi[1] - 1);
@@ -1586,15 +1599,19 @@ function renderInspector() {
         <button class="gbtn ws-cp big" data-copytpl="cur">${ic('doc', 's')}复制分窗改写模板</button>
         <em>照着参考视频简单换人不用改；镜头、动作、台词前后有变化的多图参考、首尾帧和文生视频才需要。</em></div></div></div></div>`;
   // —— 高级
+  const cs0 = customSig();
   h += `<div class="adv sec" data-s="adv"><div class="hint" style="margin:0 0 10px">这里的都留空就跟随采样预设。</div>
     <div class="f"><div class="lb">采样器</div>${isNew()
       ? `<select class="inp" id="samplerSel">${[['', '跟随预设' + (pr.sampler ? '（' + pr.sampler + '）' : '')], ...SAMPLERS_NEW.filter(([v]) => v !== 'res_2s' || cap('res2s') || s.sampler === v)].map(([v, n]) => `<option value="${v}" ${s.sampler === v ? 'selected' : ''}>${n}</option>`).join('')}</select>
          ${MULTISTEP.includes(s.sampler || pr.sampler) ? `<div class="hint">这个采样器要记前几步的结果：开长视频分窗口时，窗口衔接只能用「接续」，生成时会自动改用。</div>` : ''}`
       : `<div class="seg">${[['', '预设'], ['euler', 'euler'], ['lcm', 'lcm'], ['piflow', 'piflow']].map(([v, n]) => `<button data-sampler="${v}" class="${s.sampler === v ? 'on' : ''}">${n}</button>`).join('')}</div>`}</div>
     ${pr.id === 'remake' && ck && !/remake/i.test(ck.name) && !s.loras.some(l => /remake/i.test(l.file || '')) ? `<div class="hint warn">现在的主模型和 LoRA 里都没有 Viggle Remake。要么在「模型」里换成 viggle_remake 的主模型，要么在 LoRA 里加一个 viggle_remake 的 LoRA，不然出来的不是 Remake 的效果。</div>` : ''}
-    <div class="row"><label class="f" style="flex:1"><div class="lb">步数</div><input class="inp num" type="number" id="steps" value="${s.steps}" placeholder="自动 ${autoSteps()}"></label>
+    <div class="row"><label class="f" style="flex:1"><div class="lb">步数${cs0 ? '<span class="val">跟着 sigma</span>' : ''}</div><input class="inp num" type="number" id="steps" value="${cs0 ? (cs0.list ? cs0.list.length - 1 : '') : s.steps}" placeholder="${cs0 ? '—' : '自动 ' + autoSteps()}" ${cs0 ? 'disabled title="已开自定义 sigma：步数 = sigma 个数减一，不能单独改"' : ''}></label>
     <label class="f" style="flex:1"><div class="lb">CFG</div><input class="inp num" type="number" step="0.1" id="cfg" value="${s.cfg}" placeholder="${pr.cfg ?? '预设'}"></label></div>
-    ${pr.knots ? `<div class="hint">这个预设是 ${autoSteps()} 步${pr.shift ? `，shift ${pr.shift}` : ''}。不填就跟着预设；填了按你填的步数生成对应的 sigma 表。</div>` : ''}
+    ${pr.knots && !cs0 ? `<div class="hint">这个预设是 ${autoSteps()} 步${pr.shift ? `，shift ${pr.shift}` : ''}。不填就跟着预设；填了按你填的步数生成对应的 sigma 表。</div>` : ''}
+    <div class="f sig-f"><div class="sig-h"><div class="lb">自定义 sigma</div><button class="toggle ${s.sigOn ? 'on' : ''}" id="sigT" title="${s.sigOn ? '点一下关掉，回到按步数生成 sigma' : '打开后自己填整张 sigma 表，步数跟着它走'}"></button></div>
+    ${s.sigOn ? `<textarea class="inp sig-inp" id="sigmas" rows="3" spellcheck="false" placeholder="1.0, 0.9767, 0.9474, 0.9091, 0.8571, 0.7826, 0.6667, 0.4615, 0.0">${esc(s.sigmas)}</textarea>
+    ${cs0.err ? `<div class="hint warn">${cs0.err}</div>` : `<div class="hint">共 <b>${cs0.list.length - 1}</b> 步（${cs0.list.length} 个数）。步数跟着这张表走，上面的步数不能单独改。和 ComfyUI 里 SIGMAS 的写法一样，从 1 降到 0，可以直接贴 ComfyUI 打印出来的那串数。${cs0.list[cs0.list.length - 1] > 0 ? '<br>最后一个数不是 0：画面会留一点噪点没去干净。' : ''}</div>`}` : ''}</div>
     ${isNew() ? (() => { const [dv, da] = (pr.shift || '12/3').split('/'); return `<div class="row"><label class="f" style="flex:1"><div class="lb">视频 sigma 偏移</div><input class="inp num" type="number" step="0.1" min="0.1" id="shiftV" value="${s.shiftV}" placeholder="${dv}"></label>
     <label class="f" style="flex:1"><div class="lb">音频 sigma 偏移</div><input class="inp num" type="number" step="0.1" min="0.1" id="shiftA" value="${s.shiftA}" placeholder="${da}"></label></div>
     <div class="hint">就是 ComfyUI 里 MiniMax H3 SigmaShift 节点的两个数（shift_video / shift_audio）。音频的 sigma 由视频的 sigma 按这两个数换算：音频偏移越大，声音越晚定型、越跟着画面走；越小越早定型。${knotsOf() ? '这个预设自带 sigma 表，视频偏移只影响换算出来的音频 sigma 和 ControlNet 的生效区间。' : '没有自带 sigma 表时，视频偏移也决定视频的 sigma 表。'}留空跟随预设（${dv}/${da}）。</div>`; })() : ''}
@@ -1657,6 +1674,7 @@ function bindInspector() {
     else if (b.id === 'dice') { s.seed = Math.floor(Math.random() * 2 ** 31); s.seedLock = true; }
     else if (b.id === 'lock') { s.seedLock = !s.seedLock; }
     else if (b.id === 'winT') s.winOn = !s.winOn;
+    else if (b.id === 'sigT') { if (!s.sigOn && !s.sigmas) s.sigmas = (stepKnots() || knotsForN(stepsOf())).split(',').join(', '); s.sigOn = !s.sigOn; }
     else if (d.dhold !== undefined) s.dials[+d.dhold].hold = !s.dials[+d.dhold].hold;
     else if (d.ddel !== undefined) s.dials.splice(+d.ddel, 1);
     else if (d.refsz !== undefined) s.refSize = d.refsz;
@@ -1703,6 +1721,7 @@ function bindInspector() {
     if (el.id === 'inpG') inpOf(s).grow = clamp(parseInt(el.value) || 0, 0, 256);
     if (el.id === 'inpF') inpOf(s).feather = clamp(parseInt(el.value) || 0, 0, 256);
     if (el.id === 'steps') s.steps = el.value === '' ? '' : parseInt(el.value);
+    if (el.id === 'sigmas') { s.sigmas = el.value.trim(); save(); renderInspector(); }
     if (el.id === 'samplerSel') { s.sampler = el.value; save(); renderInspector(); }
     if (el.id === 'cfg') s.cfg = el.value === '' ? '' : +el.value;
     if (el.id === 'shiftV') s.shiftV = el.value === '' || !(+el.value > 0) ? '' : +el.value;
@@ -2152,7 +2171,7 @@ function inpMode(o = null, t = tab) {
 let moreTab = localStorage.getItem('h3tela_moretab') || 'adv';
 function moreTabs(h) {
   const s = S(), has = k => h.includes(`data-s="${k}"`);
-  const L = [['adv', '采样', !!(s.sampler || s.steps !== '' || s.cfg !== '' || s.shiftV !== '' || s.shiftA !== '')], ['up', '放大', !!upMode()], ['cn', 'ControlNet', !!(s.cn && s.cn.on)],
+  const L = [['adv', '采样', !!(s.sampler || s.steps !== '' || s.cfg !== '' || s.shiftV !== '' || s.shiftA !== '' || s.sigOn)], ['up', '放大', !!upMode()], ['cn', 'ControlNet', !!(s.cn && s.cn.on)],
     ['win', '长视频', !!s.winOn], ['inp', '局部重绘', !!inpMode()]].filter(([k]) => has(k));
   if (!L.length) return '';
   const cur = L.some(([k]) => k === moreTab) ? moreTab : L[0][0];
@@ -2350,7 +2369,9 @@ function extrasOf(s = S(), pr = presetOf()) {
     if (U.lmode === 'split') {
       o.s1 = +U.s1 > 0 ? Math.round(+U.s1) : Math.max(1, stepsOf() - 1); o.s2 = +U.s2 > 0 ? Math.round(+U.s2) : 1;
       if (U.split) o.split = +U.split;
-      if (pr.knots || s.steps !== '') o.knots = knotsForN(o.s1 + o.s2);
+      const cs = customSig();
+      if (cs && cs.list && o.s1 + o.s2 !== cs.list.length - 1) throw new Error(`latent 二采：自定义 sigma 是 ${cs.list.length - 1} 步，两段步数加起来要等于 ${cs.list.length - 1}`);
+      if (pr.knots || s.steps !== '' || cs) o.knots = knotsForN(o.s1 + o.s2);
     } else if (U.lmode === 'refine') o.denoise = +U.denoise || 0.55;
     ex.lup = o;
     if (s.up.chain && cap('ups')) ex.ups = { ...upsParams(s.up), after: true };
@@ -2434,7 +2455,9 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
   if (req.window_frames && req.frames > req.window_frames) req.cfg = 1;
   const opts = [];
   if (req.window_frames && isNew()) { const wb = MULTISTEP.includes(sampler) ? 'pin' : '';  /* 衔接方式用 tela 默认（自动）；多步采样器只能用接续 */ if (wb) req.window_blend = wb; }
-  if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
+  const cs = customSig();
+  if (cs) { if (cs.err) throw new Error('自定义 sigma：' + cs.err); opts.push('knots=' + cs.knots); }
+  else if (sampler === 'piflow') { if (s.steps !== '') req.steps = +s.steps; }
   else if (pr.steps && !pr.knots) req.steps = s.steps !== '' && +s.steps > 0 ? Math.round(+s.steps) : pr.steps;   // 这类预设只给步数，sigma 表由 tela 按 shift 生成
   else { const kn = stepKnots(); if (kn) opts.push('knots=' + kn); }
   if (pr.shift || (isNew() && (s.shiftV !== '' || s.shiftA !== ''))) {       // sigma 偏移：视频 / 音频，留空的那个跟预设（tela 默认 12/3）

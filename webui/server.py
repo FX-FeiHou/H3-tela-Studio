@@ -3439,7 +3439,7 @@ class TelaServe:
         out = Path(req["out"])
         body = {k: v for k, v in req.items() if k != "out"}
         if str(job.get("ups_name") or "").startswith("seedvr2") and not str(body.get("prompt") or "").strip():
-            body["prompt"] = "upscale"            # tela 0.5.25～0.6.0 的 /v1/videos 都要求 prompt，SeedVR2 单独超分不给会报错（RelayVSR 不要）；SeedVR2 不看文字，随便给一句
+            body["prompt"] = "upscale"            # tela 0.5.25～0.6.3 的 /v1/videos 都要求 prompt，SeedVR2 单独超分不给会报错（RelayVSR 不要）；SeedVR2 不看文字，随便给一句
         if body.get("options"):
             body["options"] = tela_asset_opts(body["options"])
         if image:

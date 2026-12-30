@@ -39,6 +39,8 @@
     inp: '局部重绘：{mode: ""|"face"|"mask", grow, feather, invert, denoise, facefix}',
     showNeg: '界面上是否展开反向提示词',
     shiftV: '视频 sigma 偏移（ComfyUI SigmaShift 的 shift_video）；空 = 跟预设（tela 默认 12）',
+    sigOn: '自定义 sigma 开关（true/false）。打开后用 sigmas 那张表，步数 = 个数减一，steps 不再生效',
+    sigmas: '自定义 sigma 表：从 1 降到 0、严格递减的一串数，逗号隔开，如 "1.0, 0.9767, 0.9474, 0.9091, 0.8571, 0.7826, 0.6667, 0.4615, 0.0"（8 步）',
     shiftA: '音频 sigma 偏移（shift_audio）；空 = 跟预设（默认 3）。音频 sigma 由视频 sigma 按这两个数换算',
     refSize: '参考图读入大小：""（匹配成片面积，默认）或 "max"（短边最多 2048，不放大）。单张图只给文本编码器看：update_asset 的 props.promptOnly',
     audioWin: '人物替换「原片声音只锁一段」：{on: true/false, s: 开始秒, e: 结束秒 或 ""=结尾}，只在 audio=forced 时有效，不能和 latent 二采同用',
@@ -116,6 +118,8 @@
       else if (k === 'inp') Object.assign(inpOf(s), v || {});
       else if (k === 'sampler') { need(!v || SAMPLERS_NEW.some(x => x[0] === v), `没有采样器 ${v}`); s.sampler = v || ''; }
       else if (k === 'steps' || k === 'cfg') s[k] = v === '' || v == null ? '' : +v;
+      else if (k === 'sigOn') s.sigOn = !!v;
+      else if (k === 'sigmas') { const r = parseSigmas(Array.isArray(v) ? v.join(',') : v); need(!r.err, 'sigmas：' + r.err); s.sigmas = r.knots.split(',').join(', '); }
       else if (k === 'winFrames' || k === 'winOverlap') s[k] = +v;
       else if (k === 'up' || k === 'cn' || k === 'audioWin') { need(v && typeof v === 'object', `${k} 要是对象`); Object.assign(s[k], v);
         if (k === 'up') { need(['', 'latent', 'pixel'].includes(s.up.mode), 'up.mode 只能是 "" / latent / pixel'); need(['split', 'refine', 'up'].includes(s.up.lmode), 'up.lmode 只能是 split / refine / up'); if (v.file) s.up.file = findPath((CFG.latent_upscalers || []).map(x => x.file), v.file, 'latent 放大模型'); }

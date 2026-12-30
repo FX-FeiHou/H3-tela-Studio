@@ -1668,3 +1668,8 @@ html:not(.theme-dark) .ann-box { background:#fff; border-color:rgba(120,95,220,.
 .ann-n { font-size:12px; color:var(--muted); }
 .ann-prev[hidden] { display:none; }
 .avatar.ann-unread::after { content:''; position:absolute; top:2px; right:2px; width:9px; height:9px; border-radius:50%; background:#ff5a7a; box-shadow:0 0 0 2px var(--bg, #fff); }
+.sig-f { margin-top:4px; }
+.sig-h { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-bottom:6px; }
+.sig-h .lb { margin:0; }
+.sig-inp { width:100%; resize:vertical; min-height:58px; font-family:var(--mono, ui-monospace, Consolas, monospace); font-size:12px; line-height:1.5; }
+.inp.num:disabled { cursor:not-allowed; background:var(--bg-2, rgba(127,127,127,.08)); }
