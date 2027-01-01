@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # 自带的精简版 Python 不会自动把脚本目录加进来
 import updater
 import tela_errors
+import timeline
 
 ROOT = Path(__file__).resolve().parent            # .../H3-tela/webui
 TELA_HOME = ROOT.parent                           # .../H3-tela
@@ -1196,7 +1197,7 @@ def tela_models():
                 if f.is_file() and f.suffix == ".safetensors" and f.name != VAE_NAMES[kind]:
                     _shadow_file(f, d / f.name)
             _shadow_file(vae_src, d / VAE_NAMES[kind])
-        if not (sh / "diffusion_models").exists():
+        if not checkpoint_dirs(sh):
             raise OSError("目录链接没建成")
     except OSError as e:
         raise RuntimeError(f"换模型文件失败：建链接时出错（{e.strerror or e}）。可以在设置里把文本编码器、视频 VAE 改回默认 / 自动")
@@ -1207,10 +1208,14 @@ def tela_models():
     return sh, te_tag
 
 
+def checkpoint_dirs(root):
+    return [root / d for d in ("diffusion_models", "unet") if (root / d).is_dir()]
+
+
 def models_note():
     """设置里模型目录下面的提示。没问题返回空串。"""
-    if not (models_dir() / "diffusion_models").is_dir():
-        return "这个目录里还没有 diffusion_models 文件夹，模型列表会是空的"
+    if not checkpoint_dirs(models_dir()):
+        return "模型目录下没有 diffusion_models 或 unet 文件夹"
     try:
         return "；".join(support_models(False)[1])
     except Exception:
@@ -1990,15 +1995,15 @@ def kind_of(name):
 
 # ---------------------------------------------------------------- ffmpeg 工具
 
-def run(cmd, timeout=600):
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NOFLAGS)
+def run(cmd, timeout=600, *, cwd=None, stdin_data=None):
+    return subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=NOFLAGS, cwd=cwd, input=stdin_data)
 
 
 def probe(path):
     """返回 {duration, width, height, fps, audio}。失败返回 {}。"""
     try:
         r = run(["ffprobe", "-v", "error", "-show_entries",
-                 "stream=codec_type,width,height,r_frame_rate:format=duration",
+                 "stream=codec_type,width,height,r_frame_rate,nb_frames:format=duration",
                  "-of", "json", str(path)], timeout=30)
         d = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
     except Exception:
@@ -2007,6 +2012,8 @@ def probe(path):
     for s in d.get("streams", []):
         if s.get("codec_type") == "video" and "width" not in meta:
             meta["width"], meta["height"] = s.get("width"), s.get("height")
+            if str(s.get("nb_frames", "")).isdigit():
+                meta["frames"] = int(s["nb_frames"])
             try:
                 a, b = s.get("r_frame_rate", "0/1").split("/")
                 meta["fps"] = round(float(a) / float(b), 3) if float(b) else 0
@@ -2658,10 +2665,10 @@ def is_pruned(path):
 
 def scan_models():
     m = models_dir()
-    dm = m / "diffusion_models"
     ckpts = []
+    seen = set()
     bad = bad_ckpts()
-    if dm.is_dir():
+    for dm in checkpoint_dirs(m):
         for p in sorted(dm.rglob("*.safetensors"), key=lambda x: x.name.lower()):
             rel = p.relative_to(dm).as_posix()
             low = rel.lower()
@@ -2669,6 +2676,10 @@ def scan_models():
                 continue
             if re.search(r"roformer|melband|vae|umt5|t5xxl|clip_|text_enc", p.name, re.I):     # 和主模型放在同一个文件夹里的音频分离、VAE、文本编码器，不是主模型
                 continue
+            actual = p.resolve()
+            if actual in seen:
+                continue
+            seen.add(actual)
             # 旧版（2.8 及以前）在 VAE、LoRA 等别的文件缺权重时也会把主模型记成不支持；文件头是剪枝版的就不信那条旧记录
             ckpts.append({"path": str(p), "name": p.name, "rel": rel, "gb": round(p.stat().st_size / 2**30, 1), "bad": ckpt_blocked(p, bad)})
     loras, more = [], []      # more：名字看不出是 H3 的，放在「更多 LoRA」里让用户自己选
@@ -3500,7 +3511,7 @@ class TelaServe:
                 s = st.get("status")
                 if s == "completed":
                     break
-                if s == "failed" or (st.get("error") and not s):
+                if s in ("failed", "cancelled", "canceled") or (st.get("error") and not s):
                     return {"ok": False, "error": "已取消" if job.get("cancel") else self.err_text(st)}
         finally:
             job.pop("tela_id", None)
@@ -4260,6 +4271,12 @@ def write_meta(out: Path, meta, cut=None):
         return png_text_write(out, text)
     tmp = out.with_name(out.stem + "_tmp" + out.suffix)
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(out)]
+    # A timeline may repeat a long prompt dozens of times, exceeding Windows' command-line limit.
+    data = None
+    if meta.get("tab") == "long":
+        escaped = re.sub(r"([\\=;#])", r"\\\1", text)
+        data = (";FFMETADATA1\ncomment=" + escaped + "\n").encode("utf-8")
+        cmd += ["-f", "ffmetadata", "-i", "pipe:0"]
     if cut:
         # H3 只能生成 17k+5 帧，多出的尾巴在这里裁掉。直接复制码流会多带一两帧，所以画面按帧数重新编码，声音原样复制
         n = max(1, round(float(cut) * 24))
@@ -4267,8 +4284,9 @@ def write_meta(out: Path, meta, cut=None):
                 "-pix_fmt", "yuv420p", "-c:a", "copy"]
     else:
         cmd += ["-c", "copy"]
-    cmd += ["-map_metadata", "0", "-metadata", "comment=" + text, "-movflags", "+faststart", str(tmp)]
-    run(cmd, timeout=600)
+    cmd += ["-map_metadata", "1"] if data else ["-map_metadata", "0", "-metadata", "comment=" + text]
+    cmd += ["-movflags", "+faststart", str(tmp)]
+    run(cmd, timeout=600, stdin_data=data)
     if tmp.exists() and tmp.stat().st_size > 1024:
         os.replace(tmp, out)
         return True
@@ -4298,7 +4316,7 @@ def run_job(job):
     job["status"] = "running"
     job["started_at"] = time.time()
     req = dict(job["request"])
-    names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "img": "生图"}
+    names = {"ref": "人物替换", "fl": "首尾帧", "t2v": "文生视频", "img": "生图", "long": "长视频"}
     log(f"开始任务 {job['id'][:6]} · {names.get(job['tab'], job['tab'])} · {req.get('frames') or 1} 帧 · {req.get('size') or '跟随素材'}")
     log("提示词：" + (req.get("prompt") or "").replace("\n", " ")[:120])
     if job.get("copy"):
@@ -4315,7 +4333,10 @@ def run_job(job):
             new, job["blur_stats"] = blur_ref(new, job["blur"], job["id"], job)
             if job.get("cancel"):
                 raise RuntimeError("已取消")
-        req["refs"] = [new if r == trim["path"] else r for r in req.get("refs", [])]
+        req["refs"] = [new + r[len(trim["path"]):] if ref_base(r) == trim["path"] else r for r in req.get("refs", [])]
+        if req.get("shots"):
+            req["shots"] = [dict(shot, ref=[new if r == trim["path"] else r for r in shot["ref"]])
+                            if "ref" in shot else shot for shot in req["shots"]]
         if not req["refs"]:
             req.pop("refs")
     inp = job.get("inpaint") if tela_caps()["new"] and isinstance(job.get("inpaint"), dict) else None
@@ -4433,7 +4454,10 @@ def run_job(job):
         req["crf"] = 0 if job.get("cut") else out_crf()
     job["request_sent"] = req
     log("已发给 tela，开始生成…")
-    res = TELA.render(req, job, image=ext == ".png")
+    if job.get("handoffs"):
+        res = timeline.render(job, req, TELA, CACHE, run, probe, ascii_path, log)
+    else:
+        res = TELA.render(req, job, image=ext == ".png")
     sp = [o for o in req.get("options") or [] if re.match(r"(spectral|step-cache)=", str(o))]
     if not res.get("ok") and not job.get("cancel") and (sp or req.get("video_codec")) and \
             re.search(r"spectral|step.cache|liteca|nvenc|video_codec|video_preset", str(res.get("error") or ""), re.I):
@@ -4626,7 +4650,7 @@ def worker():
         with QUEUE_LOCK:
             CURRENT["job"] = None
         rec = {k: job.get(k) for k in ("id", "tab", "status", "error", "error_raw", "form", "profile", "request", "trim", "cut", "expand", "prompt_sent",
-                                       "request_sent", "out", "out_meta", "poster", "result", "chain", "copy", "blur", "blur_stats",
+                                       "request_sent", "out", "out_meta", "poster", "result", "handoffs", "chain", "copy", "blur", "blur_stats",
                                        "created_at", "started_at", "render_started", "finished_at", "fix_of",
                                        "inpaint", "refmods", "autofix", "extras", "ups_of", "extend_of", "dub_of", "auto_win")}
         rec["star"] = False
@@ -4672,6 +4696,7 @@ def job_brief(job):
         "elapsed": round(now - job["started_at"], 1) if job.get("started_at") else 0,
         "render_elapsed": round(now - job["render_started"], 1) if job.get("render_started") else 0,
         "thumb": job.get("thumb"), "chain": job.get("chain"),
+        "timeline": timeline.progress(job),
         "steps": req_steps(req), "windowed": bool(req.get("window_frames")), "auto_win": job.get("auto_win"),
     }
 
@@ -4690,7 +4715,7 @@ def speed_opts(job, req, windowed):
     sampler = str(req.get("sampler") or "lcm").lower()
     sp = str(SETTINGS.get("spectral") or "off")
     if sp in ("on", "speed") and caps.get("spectral") and not image:
-        why = ("长视频分窗口" if windowed else
+        why = ("分镜接续" if job.get("handoffs") else "长视频分窗口" if windowed else
                "续写" if has("extend") else "只配音" if has("dub") else
                "引导方式 / SLG" if has("guidance", "slg") else
                "局部重绘" if has("canvas", "mask", "facefix") or any(re.fullmatch(r"denoise=0?\.\d+", str(o)) for o in opts) else
@@ -4963,7 +4988,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             return self.send_json({"ok": True, "settings": SETTINGS, "version": app_version(),
                                    "own_models": os.environ.get("TELA_STUDIO_MODELS") or str(OWN_MODELS), "own_tela": str(OWN_TELA), "cache_default": str(default_tela_cache()), "gpus": GPUS, "auto_vram": auto_vram_budget(), "vram_last": dict(VRAM_LAST, note=vram_note(VRAM_LAST)) if VRAM_LAST else None, "engine": engine_info(), "mcp": {"python": str(Path(sys.executable).resolve()), "script": str(Path(__file__).resolve().parent / "mcp_server.py")}, "text_encoders": text_encoders(), "te_default": TE_NAME, "vae": vae_info(), "depth": depth_info(), "model_links": MODEL_LINKS,
-                                   "models_ok": (models_dir() / "diffusion_models").is_dir(), "models_note": models_note(), "taeh3": taeh3_file(),
+                                   "models_ok": bool(checkpoint_dirs(models_dir())), "models_note": models_note(), "taeh3": taeh3_file(),
                                    "home": str(ROOT.parent), "host": os.environ.get("TELA_STUDIO_HOST", ""), "cloud": CLOUD, "password": bool(PASSWORD)})
         if path == "/api/refmods":
             return self.send_json({"ok": True, "refmods": list_refmods(), "dir": str(refmod_dir())})
@@ -5335,18 +5360,23 @@ class Handler(BaseHTTPRequestHandler):
     def post_api_jobs(self):
         body = self.read_json()
         tab, req, prof = body.get("tab"), body.get("request") or {}, body.get("profile") or {}
-        if tab not in ("ref", "fl", "t2v", "img"):
+        if tab not in ("ref", "fl", "t2v", "img", "long"):
             return self.send_json({"ok": False, "error": "未知页面"}, 400)
         if not (req.get("prompt") or "").strip():
             return self.send_json({"ok": False, "error": "提示词不能为空"}, 400)
         if not prof.get("checkpoint") or not Path(prof["checkpoint"]).is_file():
             return self.send_json({"ok": False, "error": "主模型文件不存在"}, 400)
+        try:
+            track = timeline.validate(req, ref_base, body.get("handoffs")) if tab == "long" else None
+        except ValueError as exc:
+            return self.send_json({"ok": False, "error": str(exc)}, 400)
         for p in list(req.get("refs") or []) + [req.get("first_frame"), req.get("last_frame")]:
             if p and not Path(ref_base(p)).is_file():
                 return self.send_json({"ok": False, "error": f"素材不存在：{Path(ref_base(p)).name}"}, 400)
         job = {"id": uuid.uuid4().hex, "tab": tab, "status": "queued", "request": req, "trim": body.get("trim"), "cut": body.get("cut"), "expand": bool(body.get("expand")), "looks": body.get("looks"),
                "profile": {"checkpoint": prof["checkpoint"], "loras": prof.get("loras") or []},
-               "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(),
+               "form": body.get("form"), "thumb": body.get("thumb"), "created_at": time.time(), "timeline": track,
+               "handoffs": body.get("handoffs") if track else None,
                "chain": body.get("chain") if isinstance(body.get("chain"), dict) else None, "copy": bool(body.get("copy")),
                "inpaint": body.get("inpaint") if isinstance(body.get("inpaint"), dict) else None,
                "autofix": bool(body.get("autofix")),
@@ -5767,7 +5797,7 @@ def main():
               + f"；tela：{tela_exe()}")
     else:
         print(f"小肥猴 H3-tela Studio v{shown}：http://127.0.0.1:{port}    （关掉这个窗口会同时停止 tela）")
-    print(f"模型目录：{models_dir()}" + ("" if (models_dir() / "diffusion_models").is_dir() else "    （里面还没有 diffusion_models，先把模型包解压进去）"))
+    print(f"模型目录：{models_dir()}" + ("" if checkpoint_dirs(models_dir()) else "    （缺少 diffusion_models 或 unet，先把模型包解压进去）"))
     if not CLOUD:
         updater.cleanup()
         # 启动后悄悄查一次有没有新版本，查不到不打扰

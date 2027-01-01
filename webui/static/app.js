@@ -137,7 +137,7 @@ const winWarn = s => +s.winFrames > singleMaxF() ? `<div class="hint warn">超�
 const SEC_NAMES = ['subject_definitions', 'summary', 'retention_analysis', 'detailed_description', 'overall_soundscape', 'non_diegetic_music'];
 const SHOT_RE = /^[ \t]*\[Shot\s*(\d+)\]/gim;
 const hasShots = p => /^[ \t]*\[Shot\s*\d+\]/im.test(p || '');
-function shotsOf(desc, total) {
+function promptShotsOf(desc, total) {
   const ms = [...desc.matchAll(SHOT_RE)];
   if (!ms.length) return { head: desc, shots: [] };
   const shots = ms.map((m, i) => {
@@ -177,7 +177,7 @@ function splitByShots(prompt, frames, wf, wo) {
   while ((m = re.exec(prompt))) { if (m.index > last || name !== null) parts.push([name, prompt.slice(last, m.index)]); name = m[1]; last = m.index + m[0].length; }
   parts.push([name, prompt.slice(last)]);
   const di = parts.findIndex(x => x[0] === 'detailed_description');
-  const { head, shots } = shotsOf(di >= 0 ? parts[di][1] : prompt, total);
+  const { head, shots } = promptShotsOf(di >= 0 ? parts[di][1] : prompt, total);
   if (!shots.length) return null;
   // 每个镜头只放进一段：开始时间落在哪个窗口新生成的范围里就归哪段；台词跟着镜头走，自然只说一次
   const own = wins.map((w, k) => [(k ? wins[k - 1][1] : 0) / FPS, w[1] / FPS]);
@@ -485,6 +485,22 @@ const TABS = {
     need: () => '',
   },
 };
+TABS.long = {
+  name: '长视频', short: '长视频', icon: 'video', window: true,
+  slots: [
+    { key: 'pics', label: '参考图', kind: 'image', multi: true },
+    { key: 'vids', label: '参考视频', kind: 'video', multi: true, max: 4 },
+    { key: 'audio', label: '参考音频', kind: 'audio', multi: true, max: 3 },
+    { key: 'first', label: '全片首帧', kind: 'image', single: true, fold: true, plain: '首帧' },
+    { key: 'last', label: '全片尾帧', kind: 'image', single: true, fold: true, plain: '尾帧' },
+  ],
+  ckpt: /ref2va/i, rec: /ref2va|fl2va/i,
+  presets: TABS.ref.presets.filter(p => p.id !== 'remake'),
+  audio: [['generate', '生成声音'], ['none', '无声']],
+  ph: '全片共用的角色、场景与画面风格',
+  templates: [...TABS.t2v.templates.slice(0, 2), ...TABS.ref.templates.slice(-1)],
+  need: () => '',
+};
 const TAB_IDS = Object.keys(TABS);
 
 const DEF = tab => {
@@ -499,6 +515,7 @@ const DEF = tab => {
     up: { mode: '', file: '', scale: 1.5, lmode: 'split', s1: '', s2: 1, split: '', denoise: 0.55, pixel: 'relayvsr', detail: '', chain: false, interval: '', cfix: 'lab', tile: 0 },
     cn: { on: false, file: '', strength: 1, start: 0, end: 1, src: 'edges' },
     ...(t.presets[0].pika ? { pika: true, plora: { [t.presets[0].id + ':0']: PIKA_FILE } } : {}),   // 默认预设带 pika 开关的，开关默认开
+    ...(tab === 'long' ? { timeline: Timeline.create(), side: 480, autoFill: false } : {}),
   };
 };
 
@@ -591,7 +608,8 @@ function ckptOf(t = tab) {
   const s = ST[t];
   if (s.ckpt && CFG.checkpoints.some(c => c.path === s.ckpt)) return s.ckpt;
   const c = CFG.checkpoints.find(c => TABS[t].ckpt.test(c.name));
-  return c ? c.path : (CFG.checkpoints[0] || {}).path || '';
+  const match = c || CFG.checkpoints.find(x => TABS[t].rec.test(x.name));
+  return match ? match.path : (CFG.checkpoints.find(x => !/h3[-_]image/i.test(x.name)) || CFG.checkpoints[0] || {}).path || '';
 }
 const presetOf = (t = tab) => TABS[t].presets.find(p => p.id === ST[t].preset) || TABS[t].presets[0];
 const baseName = p => (p || '').split(/[\\/]/).pop();
@@ -686,7 +704,7 @@ function renderAssets() {
     const items = s.assets[sl.key];
     const ups = UPLOADING[tab + ':' + sl.key] || [];
     const tkLabel = sl.kind === 'image' && !sl.single ? (items.length ? `&lt;${tk[sl.key][0]}&gt;${items.length > 1 ? '…' : ''}` : '&lt;Picture n&gt;')
-      : sl.key === 'vids' ? '&lt;Video 2…&gt;' : sl.kind === 'video' ? '&lt;Video 1&gt;' : '';
+      : sl.key === 'vids' ? (tab === 'long' ? '&lt;Video n&gt;' : '&lt;Video 2…&gt;') : sl.kind === 'video' ? '&lt;Video 1&gt;' : '';
     let body = '';
     if (sl.plain) {
       const x = items[0];
@@ -1101,12 +1119,13 @@ const canFill = (s = S()) => tab === 'ref' && s.assets.pics.length && s.assets.v
 const oneLiner = (s = S()) => tab === 'ref' && !s.autoFill && s.assets.pics.length && s.assets.video.length && s.prompt.trim() && !/subject_definitions|detailed_description/.test(s.prompt);
 function renderComposerBar() {
   const t = TABS[tab], s = S();
+  const track = Timeline.render();
   const tk = Object.values(tokens()).flat().filter(x => /^(Picture|Video)/.test(x));
   const n = t.image ? s.count : 1;
   const ck = (CFG.checkpoints || []).find(c => c.path === ckptOf()), pr = presetOf();
   const g = tab === 'ref' && guideOf();
   const mdP = tab === 'ref' && MDM ? planShotMd(MDM.md)[MDM.cur] : null;          // 读了分镜 md：秒数显示当前这一块的
-  const durS = mdP ? mdP.len : g ? cutLen(g) : s.sec;
+  const durS = track ? track.duration : mdP ? mdP.len : g ? cutLen(g) : s.sec;
   const ratio = s.ratio === 'auto' ? '跟随素材' : s.ratio === 'custom' ? customWH(s).join('×') : s.ratio;
   const pic = s.ratio === 'custom' ? `<b>${ratio}</b>${t.image ? (s.count > 1 ? `<i></i>${s.count} 张` : '') : (g && !mdP ? '' : `<i></i>${secs(durS)}`)}` : t.image ? `<b>${ratio}</b><i></i>${(ITIERS.find(x => x[0] === s.tier) || [0, ''])[1]}${s.count > 1 ? `<i></i>${s.count} 张` : ''}` : `<b>${ratio}</b><i></i>${sideOf()}p${g && !mdP ? '' : `<i></i>${secs(durS)}`}`;
   const au = t.audio ? (t.audio.find(x => x[0] === s.audio) || [])[1] : '';
@@ -1119,7 +1138,7 @@ function renderComposerBar() {
     `<button class="tok plain" data-tpl="1">${ic('doc', 's')}模板</button>` +
     `<button class="tok plain ${s.showNeg ? 'on' : ''}" data-neg="1">${ic('minus', 's')}反向</button>` +
     `<button class="tok plain" data-load="1" title="选一个以前生成的视频或图片（也可以直接拖到提示词框里），把当时的提示词、素材和全部参数读回来">${ic('folder', 's')}读取参数</button>` +
-    (tab === 'ref' ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
+    (tab === 'ref' && !track ? `<button class="tok plain fill ${s.autoFill ? 'on' : ''}" data-fill="1" title="打开后，提示词只写一句话就行（例如：把 <Video 1> 里的人物替换成 <Picture 1> 里的人物），生成时在后台按固定规则补齐成 H3 的六段式再发给 tela。已经写成六段式的不会再动。">${ic('spark', 's')}自动补齐提示词</button>` +
       (s.autoFill ? `<button class="tok plain" data-fillv="1" title="看看这句话补齐后实际发给 tela 的提示词">预览</button>` : '') : '') +
     `<span class="grow"></span>${oneLiner() ? `<button class="tok plain warn" data-tpl="1" title="tela 文档：Ref2VA 用一句话提示词时，经常原样照抄参考视频，少步数 LoRA 下更明显；它要的是六段式">${ic('alert', 's')}一句话提示词可能换不掉人，换不掉就用六段式</button>` : ''}<span class="cnt num">${s.prompt.length} 字</span></div>` +
     `<div class="deck">` +
@@ -1127,7 +1146,7 @@ function renderComposerBar() {
     pill('pic', 'single', pic) +
     pill('gen', 'dice', `<b>${s.seedLock ? '种子 ' + s.seed : '随机种子'}</b>${au ? `<i></i>${au}` : ''}`) +
     pill('more', 'sliders', '更多设置' + (extra || inpMode() || (t.window && s.winOn) || (s.cn && s.cn.on && cap('cn') && !t.image) || upMode() ? '<u></u>' : '')) +
-    `<span class="grow"></span><button class="gen" id="gen"><span class="g-ic">${ic('spark')}</span>生成${n > 1 ? ` × ${n}` : ''}<kbd>Ctrl ↵</kbd></button></div>`;
+    `<span class="grow"></span><button class="gen" id="gen"><span class="g-ic">${ic('spark')}</span>${track ? '生成整片' : '生成'}${n > 1 ? ` × ${n}` : ''}<kbd>Ctrl ↵</kbd></button></div>`;
   $('#gen').onclick = submit;
   if (sheetKey) placeSheet();
 }
@@ -1552,6 +1571,8 @@ function renderInspector() {
       ${s.tier >= 8 ? `<div class="hint">8MP 以上很吃显存和时间，tela 文档说 16MP 峰值约 13GB（INT4 主模型）。</div>` : ''}</div>`}
       <div class="f"><div class="lb">张数</div><div class="stepper"><button data-cnt="-1">−</button><span class="num">${s.count}</span><button data-cnt="1">+</button></div>
       ${s.count > 1 ? `<div class="hint">会拆成 ${s.count} 个任务排队，种子${s.seedLock ? '依次 +1' : '各自随机'}。</div>` : ''}</div>`;
+  } else if (Timeline.active()) {
+    h += `<div class="hint">时间线 · ${secs(Timeline.plan().duration)}</div>`;
   } else if (tab === 'ref' && guideOf()) {
     /* 时长跟参考视频里选中的片段走，在时间轴上看 */
   } else {
@@ -1587,10 +1608,12 @@ function renderInspector() {
     ${F && D.error ? `<div class="hint warn">${esc(D.error)}<button class="link" data-depthget style="margin-left:6px">打开下载页</button></div>` : ''}</div>`; }
   h += `</div>`;
   h += inpaintSec();
-  h += cnSec();
-  h += upSec();
+  if (tab !== 'long') {
+    h += cnSec();
+    h += upSec();
+  }
   // —— 长视频
-  if (T.window) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
+  if (T.window && !Timeline.active()) h += `<div class="sec" data-s="win"><div class="sec-h">长视频分窗口<span class="grow"></span><button class="toggle ${s.winOn ? 'on' : ''}" id="winT"></button></div>
     <div class="hint" style="margin:-6px 0 10px">${tab === 'ref' ? '人物替换开启长视频分窗口，动作更加精准。分段生成后融合，显存不涨。' : `超过当前显存一次能生成的长度（约 ${Math.floor(singleMaxF() / FPS)} 秒）再开，分段生成，显存不涨。打开后要用 || 把提示词按窗口分段。`}</div><div class="sec-body ${s.winOn ? '' : 'dim'}"><div class="f" style="margin:0 0 8px"><div class="lb">窗口大小<span class="val num" id="winVal">${winLabel(s)}</span></div>
       <input type="range" min="${WIN_N0}" max="${WIN_N1}" step="1" value="${clamp(Math.round((+s.winFrames - 5) / 17), WIN_N0, WIN_N1)}" id="winR" class="rng-win"><div class="ticks num at notch">${[3, 6, 10, 15, 20, 25, 30].map(x => `<span style="left:${(Math.round((x * FPS - 5) / 17) - WIN_N0) / (WIN_N1 - WIN_N0) * 100}%">${x}s</span>`).join('')}</div>
       <div id="winWarn">${winWarn(s)}</div>
@@ -1871,7 +1894,10 @@ function renderStage() {
   const guide = tab === 'ref' && res && vmode === 'wipe' ? (hg || cur) : cur;
   const vsl = TABS[tab].slots.find(x => x.kind === 'video');
   if (tab === 'ref' && vmode === 'result' && !cur) vmode = 'side';
-  if (tab === 'ref') {
+  if (tab === 'long') {
+    html = res ? mediaPane(res, '整片预览', true)
+      : h && h.status !== 'done' ? `<div class="pane">${errHtml(h)}</div>` : Timeline.stage();
+  } else if (tab === 'ref') {
     const g = guide ? playerHtml(fileUrl(guide.path), `data-guide ${guide.poster ? `poster="${fileUrl(guide.poster)}"` : ''} muted`) : '';
     const gtr = guide ? trimOf(guide) : null;
     if (res && guide && vmode === 'wipe') {
@@ -1935,7 +1961,12 @@ function bindPlayers(root, guide) {
     sc.addEventListener('pointerdown', e => { sc.setPointerCapture(e.pointerId); seek(e); sc.onpointermove = seek; });
     sc.addEventListener('pointerup', () => { sc.onpointermove = null; });
     // 中间舞台上的视频：一直静音循环播放，鼠标移上去才出声，移开又静音
-    if (pl.closest('#stage')) {
+    if (pl.closest('#stage') && tab === 'long') {
+      v.loop = false;
+      v.addEventListener('loadedmetadata', () => {
+        if (tab === 'long' && pl.closest('.tl-sample')) v.currentTime = Math.min(v.duration, Timeline.plan().row.start / FPS);
+      }, { once: true });
+    } else if (pl.closest('#stage')) {
       const setMute = m => { v.muted = m; pm.innerHTML = ic(m ? 'mute' : 'vol', 's'); };
       const start = () => { if (tr && (v.currentTime < tr.s || v.currentTime >= tr.e)) v.currentTime = tr.s; v.play().catch(() => { }); };
       v.loop = true; setMute(true);
@@ -2135,7 +2166,7 @@ async function resultAction(a, h) {
     if (base) return h.extend_of ? extendBox(base) : dubBox(base);
     // 修脸出来的那条：再来 = 对原片再修一次
     if (h.fix_of && HIST.some(x => x.id === h.fix_of)) { const r = await api('/api/facefix', { id: h.fix_of }); toast(r.ok ? '对原片再修一次，已排进队列' : (r.error || '没排上'), r.ok ? 'ok' : 'err', 4200); if (r.ok) poll(); return; }
-    await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand,
+    await enqueue({ tab: h.tab, request: { ...h.request, seed: -1 }, handoffs: h.handoffs, profile: h.profile, form: h.form, trim: h.trim, cut: h.cut, expand: h.expand,
       inpaint: h.inpaint || undefined, refmods: h.refmods || undefined, autofix: h.autofix || undefined, blur: typeof h.blur === 'string' ? h.blur : undefined, extras: h.extras || undefined });
   }
   if (a === 'reuse') reuse(h);
@@ -2389,6 +2420,10 @@ function extrasOf(s = S(), pr = presetOf()) {
   return Object.keys(ex).length ? ex : null;
 }
 function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词、用哪几张图、取视频的哪一段都由它定，其余用页面设置
+  if (!o && Timeline.active()) return [Timeline.build()];
+  return baseJobs(o);
+}
+function baseJobs(o = null) {
   const T = TABS[tab], s = S(), pr = presetOf();
   if (!o) {
     const miss = T.need(s); if (miss) throw new Error(miss);
@@ -2478,6 +2513,7 @@ function buildJobs(o = null) {          // o = 分镜 md 的一块：提示词�
 async function enqueue(job) {
   const r = await api('/api/jobs', job);
   if (!r.ok) { toast(r.error, 'err'); return false; }
+  Timeline.queued(job, r.id);
   return true;
 }
 async function submit() {
@@ -2489,8 +2525,8 @@ async function submit() {
     renderInspector();
     try { jobs = buildJobs(); } catch (e2) { return jobErr(e2); }
   }
-  if (!(await askWinSplit(jobs, () => ''))) return;
-  if (!(await askAutoWin(jobs, () => ''))) return;
+  if (!Timeline.active() && !(await askWinSplit(jobs, () => ''))) return;
+  if (!Timeline.active() && !(await askAutoWin(jobs, () => ''))) return;
   const bck = (CFG.checkpoints || []).find(c => c.path === ckptOf());
   if (bck && bck.bad) return toast(`tela 读不了这个主模型：${shortName(bck.name)}。tela 只能加载剪枝版，点下面的模型按钮换一个带 pruned 的。`, 'err', 7000);
   if (SETTINGS.notify && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -2522,6 +2558,7 @@ function estimate(job) {
 }
 function renderStatus() {
   const st = STATUS, t = st.tela || {}, cur = st.current, g = st.gpu || {};
+  Timeline.progress();
   if (g.mem_total && g.mem_total !== GPU_MB) { GPU_MB = g.mem_total; if ($('#durR') || $('#track')) { renderInspector(); renderAssets(); } }
   if (st.vram) {
     const k0 = singleMaxF() + ':' + !!restartGain(refFrames());
@@ -2553,7 +2590,7 @@ function renderStatus() {
   document.body.classList.toggle('busy', !!cur);
   if (cur) {
     run.classList.remove('hidden');
-    const est = cur.stage === '加载模型' || cur.stage === '截取视频' || cur.stage === '人脸白模' ? null : estimate(cur);
+    const est = cur.timeline || cur.stage === '加载模型' || cur.stage === '截取视频' || cur.stage === '人脸白模' ? null : estimate(cur);
     let stage = cur.stage, pct = null, eta = '';
     // 分窗口：tela 日志里的 window_step 告诉我们在跑第几个窗口、第几步；这时阶段只听日志，不按预估时间猜
     const WN = cur.win && cur.win.n > 1 ? cur.win : null;
@@ -2591,6 +2628,12 @@ function renderStatus() {
       if (idx === 2 && !WN.phase) eta = '采样第 1 步…'; if (per > 0 && idx === 2) { const left = (1 - f) * n * S * WN.unit_ms / 1000; eta = (WN.frac || 0) >= 1 ? '采样完成，准备解码' : `采样约剩 ${mmss(Math.max(1, left))}`; }
       if (idx > 2 || stage === '收尾') eta = idx === 3 ? '正在解码，一般几秒到几十秒' : '快好了';
     }
+    if (cur.timeline?.index) {
+      const tr = cur.timeline;
+      pct = tr.percent;
+      fills = null;
+      eta = `第 ${tr.index}/${tr.count} 镜 · ${tr.phase} · 整片 ${pct}%`;
+    }
     // 进度信息画在 #runBody 里：每次轮询只重画它，上面的采样预览不会被冲掉、不闪
     let body = $('#runBody');
     if (!body) { run.innerHTML = '<div id="runBody"></div>'; body = $('#runBody'); }
@@ -2615,7 +2658,10 @@ function renderStatus() {
       if (!h) return;
       if (h.status === 'done') {
         sel[h.tab] = h.id; save();
-        if (h.tab === tab) renderStage();
+        if (h.tab === tab) {
+          renderStage();
+          if (tab === 'long') Timeline.updatePosters();
+        }
         toast(`${TABS[h.tab].short}完成 · 用时 ${mmss(h.finished_at - h.started_at)}`);
         notifyDone(true, `${TABS[h.tab].name}完成`, `用时 ${mmss(h.finished_at - h.started_at)} · ${(h.request.prompt || '').slice(0, 40)}`, h.poster);
       } else if (h.status === 'failed') { sel[h.tab] = h.id; if (h.tab === tab) renderStage(); toast('任务失败：' + (h.error || ''), 'err', 6000);
@@ -3492,6 +3538,7 @@ function renderTabs() {
 function moveInd() { const a = $('.tab.active'), ind = $('#tabInd'); if (a && ind) { ind.style.left = a.offsetLeft + 'px'; ind.style.width = a.offsetWidth + 'px'; } }
 // 每页顶部的横幅：封面图、标题、说明、要点
 const HERO = {
+  long: { tag: 'H3', p: '长视频' },
   ref: { cover: 'mine-motion', tag: 'Ref2VA', p: '把参考视频里的人换成人物图里的人，或者让人物图里的人做视频里的动作。动作、镜头和声音跟着原视频走。', meta: [['video', '参考视频定动作'], ['image', '人物图定长相'], ['scissors', `截取最长 ${MAX_SEC / 60} 分钟`], ['music', '保留原片声音']] },
   fl: { cover: 'tool-video-extend', tag: 'FL2VA', p: '给出第一帧和最后一帧，中间怎么动交给模型。首尾帧都可以只给一张。', meta: [['frame', '首帧 / 尾帧'], ['zap', 'Turbo 8 步'], ['music', '自动配声音']] },
   t2v: { cover: 'tool-video-generation', tag: 'T2VA', p: '只写文字，生成带声音的视频。可以写台词，让人物开口说话。', meta: [['doc', '纯文字'], ['mic', '台词对口型'], ['music', '自动配声音']] },
@@ -3506,6 +3553,7 @@ function renderHero() {
 function renderAll() { renderHero(); renderAssets(); renderComposer(); renderInspector(); renderStage(); renderDock(true); }
 function switchTab(t) {
   tab = t; localStorage.setItem('h3tela_tab', t);
+  $('.app').classList.toggle('long-page', t === 'long');
   $$('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === t)); moveInd();
   if (!sel[t]) { const h = HIST.find(x => x.tab === t && x.status === 'done'); if (h) sel[t] = h.id; }
   closePop(); closeSheet(); renderAll();
@@ -3533,12 +3581,12 @@ async function init() {
   $('#bLog').onclick = openLog; $('#bSet').onclick = openSettings;
   $('#status').onclick = statusMenu;
   $('#bOut').onclick = () => api('/api/open_dir', { dir: 'outputs' });
-  $('#bReset').onclick = () => { if (sheetKey === 'model') return refreshModels(); const s = S(), d = DEF(tab); ST[tab] = Object.assign(d, { assets: s.assets, prompt: s.prompt, neg: s.neg, showNeg: s.showNeg }); save(); renderInspector(); renderComposerBar(); toast('本页参数已恢复默认', 'info'); };
+  $('#bReset').onclick = () => { if (sheetKey === 'model') return refreshModels(); const s = S(), d = DEF(tab); ST[tab] = Object.assign(d, { assets: s.assets, prompt: s.prompt, neg: s.neg, showNeg: s.showNeg, timeline: s.timeline }); save(); renderInspector(); renderComposerBar(); toast('本页参数已恢复默认', 'info'); };
   $('#bTheme').onclick = () => { const d = document.documentElement.classList.toggle('theme-dark'); localStorage.setItem('h3tela_theme', d ? 'dark' : 'light'); renderThemeBtn(); };
   $('#scrim').onclick = closeDrawer; $('#dwClose').onclick = closeDrawer;
   document.addEventListener('keydown', e => {
     if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); submit(); }
-    if (e.altKey && /^[1-4]$/.test(e.key)) { e.preventDefault(); switchTab(TAB_IDS[+e.key - 1]); }
+    if (e.altKey && /^[1-5]$/.test(e.key)) { e.preventDefault(); switchTab(TAB_IDS[+e.key - 1]); }
     if (e.key === 'Escape') { closeSheet(); closePop(); $('#menu')?.remove(); $('.lightbox')?.remove(); closeDrawer(); }
   });
   addEventListener('resize', () => { moveInd(); if (sheetKey) placeSheet(); });

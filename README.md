@@ -4,6 +4,17 @@
 
 免费，仅限非商业使用。
 
+## 长视频
+
+顶栏的「长视频」有独立草稿和历史。空白工程显示一条 18 秒静音示例，示例不会参与生成。左侧添加素材，右侧填写公共提示词，再点下方镜头设置各段时长、动作和素材。点「生成整片」提交一个任务。
+
+- **分镜接续**：填目标秒数，点「均分」，或直接添加、复制、拖动分镜。每段默认使用全部素材，可以按段取消选择。生成时自动调整该段引用的 `<Picture N>`、`<Video N>`、`<Audio N>` 编号。
+- **镜头衔接**：从第二镜起，点衔接轨或镜头选择「引导」「引导＋重绘」「硬切」。默认取前段末尾 22 帧，另有 5、39、56 帧。引导用 `extend` 锁定视频前缀；重绘在此基础上多跑一次 `canvas` + 时间遮罩，强度默认 0.10，设 0 不重绘。硬切不引用前段。声音按各段保留时长拼接，不锁上一段的音频。
+- **时长**：24 fps，每镜采样帧数含引导前缀，向上对齐到 `17k+5`，最多 362 帧。成片裁掉补帧和重复区。指定全片尾帧时，末镜新增部分按目标时长均匀抽帧，保留首尾并同步调整音频速度。最多 64 镜、合计 600 秒。中间片段占用缓存空间，结束后清理。
+- **连续分窗**：同一长镜头按上下文窗口采样，时长按 H3 对齐。分窗提示词用 `||` 组合，图片和视频用 `:w` 限定窗口。重叠和融合方式整片共用；多步历史采样器固定 `pin`。
+
+需要支持 `extend`、画布重绘和分窗的 Tela，及 `ffmpeg`、`ffprobe`。首尾帧需要匹配的模型。分镜接续会复用同一个 `tela serve`；不需要额外安装前端框架。
+
 ## 下载
 
 到 [Releases](https://github.com/FX-FeiHou/H3-tela-Studio/releases/latest) 下载 `H3-tela-Studio-Win-<版本>-full.zip`，解压后双击 `小肥猴H3-tela Studio.exe`。
@@ -19,7 +30,7 @@
 | --- | --- |
 | `text_encoders/` | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` |
 | `vae/` | `minimax_h3_video_vae_int8_convrot.safetensors`、`minimax_h3_audio_vae_fp32.safetensors`，生图另需 `minimax_h3_image_vae_fp16.safetensors` |
-| `diffusion_models/` | 剪枝版（pruned）主模型，如 `minimax_h3_ref2va_pruned_int8_convrot`、`minimax_h3_fl2va_pruned_int8_convrot`、`minimax_h3_image_pruned_bf16` |
+| `diffusion_models/` 或 `unet/` | 剪枝版（pruned）主模型，如 `minimax_h3_ref2va_pruned_int8_convrot`、`minimax_h3_fl2va_pruned_int8_convrot`、`minimax_h3_image_pruned_bf16` |
 | `loras/` | 加速 LoRA 等，按需 |
 | `latent_upscale_models/` | latent 二采用的放大模型，如 `minimax_h3_latent_upscaler_3d_conv_v1_bf16`，按需 |
 | `model_patches/` | ControlNet-Union v2（剪枝版 `minimax_h3_fun_controlnet_union_2.0_pruned_*`），按需 |

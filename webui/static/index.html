@@ -14,6 +14,7 @@
   })();
 </script>
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/timeline.css">
 <script>if (document.documentElement.classList.contains('embed-canvas')) document.write('<link rel="stylesheet" href="/static/embed-canvas.css">');</script>
 </head>
 <body>
@@ -42,6 +43,7 @@
   </header>
 
   <!-- 素材常驻在左侧，在这里上传 -->
+  <div id="tl-library" hidden></div>
   <aside class="cast">
     <div class="col-head"><h2>素材</h2><span class="sub" id="assetSub"></span><span class="grow"></span><button class="link" id="bLib2"></button></div>
     <div class="cast-body" id="assets"></div>
@@ -56,10 +58,15 @@
       <div class="run hidden" id="run"></div>
     </div>
     <div class="split sh" id="spP" title="拖动调整提示词框高度，双击恢复"></div>
+    <section id="timeline" aria-label="长视频时间线" hidden></section>
     <div class="composer" id="composer">
+      <div class="tl-writer">
       <div class="mdstrip hidden" id="mdStrip"></div>
+      <div id="tl-global" hidden></div>
       <div class="pwrap"><div class="phl" id="promptHl" aria-hidden="true"></div><textarea id="prompt" spellcheck="false"></textarea></div>
       <div class="neg-wrap hidden" id="negWrap"><textarea id="neg" placeholder="反向提示词（不想出现的内容）" spellcheck="false"></textarea></div>
+      <div id="tl-editor" hidden></div>
+      </div>
       <div class="comp-bar" id="compBar"></div>
     </div>
   </section>
@@ -91,6 +98,7 @@
 </aside>
 <div class="toasts" id="toasts"></div>
 <input type="file" id="picker" hidden>
+<script src="/static/timeline.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/agent.js"></script>
 </body>
